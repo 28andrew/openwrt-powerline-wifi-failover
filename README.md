@@ -107,9 +107,8 @@ The health endpoints listen only on the Pi's Tailscale address, so they need
 Tailscale. The included service runs Tailscale's official static build, unpacked
 to RAM because the binaries would nearly fill the Pi's writable flash.
 
-If you skip Tailscale, failover is unaffected, but `camfailover status` will always say
-`healthy: 0` with `tailscaled-down`. To avoid that, remove the `tailscaled` check from
-`res_check` in the controller.
+If you skip Tailscale, failover is unaffected. `camfailover status` will show a
+`tailscaled-down` resource warning, which you can ignore.
 
 1. Install the TUN driver with `apk add kmod-tun`. Copy
    `config-examples/tailscale`, `etc/init.d/tailscale`, `etc/init.d/camhealth`,
