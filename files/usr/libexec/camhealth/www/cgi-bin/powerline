@@ -1,0 +1,33 @@
+#!/bin/sh
+# GET /powerline -> 200 while the cameras use the powerline (WIRED mode),
+# 503 while the Wi-Fi fallback is in use (or the controller state is unknown).
+# Read-only: it only reads the RAM state file. No input is used.
+S=/var/run/camfailover/state
+STALE=45
+case "$REQUEST_METHOD" in
+	GET|HEAD) ;;
+	*) printf 'Status: 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Type: text/plain\r\n\r\nmethod not allowed\n'; exit 0 ;;
+esac
+read -r up _ < /proc/uptime; up=${up%%.*}
+mode=unknown; pid=""; upd=""; since=""
+if [ -r "$S" ]; then
+	while IFS='=' read -r k v; do
+		case "$k" in
+			mode) mode=$v ;; pid) pid=$v ;; updated_up) upd=$v ;; mode_since_up) since=$v ;;
+		esac
+	done < "$S"
+fi
+code=503
+if [ -z "$upd" ]; then reason=no-state-file
+elif [ $((up - upd)) -gt "$STALE" ] || [ $((up - upd)) -lt 0 ]; then reason=stale-state
+elif [ -z "$pid" ] || [ ! -d "/proc/$pid" ]; then reason=controller-not-running
+elif [ "$mode" = WIRED ]; then code=200; reason=powerline-in-use
+elif [ "$mode" = WIFI ]; then reason=wifi-fallback-in-use
+else reason=switching
+fi
+in_mode=-1; [ -n "$since" ] && in_mode=$((up - since))
+if [ "$code" = 200 ]; then st="200 OK"; pl=true; else st="503 Service Unavailable"; pl=false; fi
+printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n' "$st"
+[ "$REQUEST_METHOD" = HEAD ] && exit 0
+clean() { printf '%s' "$1" | tr -cd 'A-Za-z0-9._-'; }
+printf '{"powerline":%s,"mode":"%s","reason":"%s","in_mode_s":%s}\n' "$pl" "$(clean "$mode")" "$reason" "$in_mode"

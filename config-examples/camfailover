@@ -1,0 +1,28 @@
+# /etc/config/camfailover - powerline primary / Wi-Fi relayd fallback for the cameras.
+# Changes take effect after: /etc/init.d/camfailover restart
+# All addresses below are examples. Lines marked CHANGE must match your network.
+config camfailover 'main'
+	option enabled '1'
+	option wired_if 'eth0'              # powerline uplink (primary)
+	option bridge 'br-lan'              # camera-side bridge
+	option wifi_if 'phy0-sta0'          # Wi-Fi client (backup uplink + management)
+	option radio 'radio0'
+	option ssid 'YOUR_WIFI_SSID'        # CHANGE: same as in /etc/config/wireless
+	option gateway '192.168.1.1'        # CHANGE: your router (answers ARP, serves HTTP)
+	option cam_nic_mac '02:00:00:00:00:01'   # CHANGE: MAC of the USB NIC, lower case (cat /sys/class/net/eth1/address)
+	option cam_nic_usb_path '2-1'       # its USB device path (starting point; found automatically if it moves)
+	option cam_nic_usb_id '0bda:8153'   # Realtek RTL8153
+	# keep the RTL8153 at USB 2.0 (SuperSpeed lanes disabled): r8152 stalls on the Pi 4 USB 3 port
+	option cam_nic_force_usb2 '1'
+	list camera '192.168.1.21'          # CHANGE: one line per camera (static IPs)
+	list camera '192.168.1.22'
+	list camera '192.168.1.23'
+	option check_interval '3'           # seconds between powerline probes (each check = probe + 1 retry)
+	option fail_count '3'               # consecutive failed checks -> Wi-Fi
+	option recover_secs '30'            # continuous powerline success before failback (doubles on flapping, max x32)
+	option health_min_cameras '1'       # cameras that must answer for /health to return 200
+	option allow_reboot '1'             # bounded reboots on LOCAL faults only
+	option reboot_min_uptime '1800'
+	option reboot_min_interval '21600'
+	option reboot_max_per_day '2'
+	option announce_ip '192.168.1.29'   # CHANGE: an UNUSED, reserved LAN address, borrowed briefly after failback

@@ -1,0 +1,7 @@
+# never commit real device config, keys or backups
+/files/etc/config/
+*.tar.gz
+*.tgz
+*.key
+*.state
+.DS_Store

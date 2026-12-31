@@ -1,0 +1,4 @@
+#!/bin/sh
+# GET /live -> 200 whenever this HTTP service (and Tailscale path to it) works.
+read -r up _ < /proc/uptime
+printf 'Status: 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"live":true,"uptime_s":%s}\n' "${up%%.*}"

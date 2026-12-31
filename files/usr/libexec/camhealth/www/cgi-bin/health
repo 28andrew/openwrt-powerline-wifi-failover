@@ -1,0 +1,37 @@
+#!/bin/sh
+# GET /health -> 200 when camfailover reports a healthy single forwarding path, else 503.
+# Read-only: it only reads the RAM state file. No input is used.
+S=/var/run/camfailover/state
+STALE=45
+case "$REQUEST_METHOD" in
+	GET|HEAD) ;;
+	*) printf 'Status: 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Type: text/plain\r\n\r\nmethod not allowed\n'; exit 0 ;;
+esac
+read -r up _ < /proc/uptime; up=${up%%.*}
+code=503; reason=no-state-file; age=-1
+pid=""; upd=""; mode=unknown; healthy=0; why=""; cu=0; ct=0; relay=""; wired=""; wifi=""; wtcp=""; nic=""; res=""; resd=""; paths=""; lpo=""; ver=""; cdet=""
+if [ -r "$S" ]; then
+	while IFS='=' read -r k v; do
+		case "$k" in
+			pid) pid=$v ;; updated_up) upd=$v ;; mode) mode=$v ;; healthy) healthy=$v ;; reason) why=$v ;;
+			cameras_up) cu=$v ;; cameras_total) ct=$v ;; camera_detail) cdet=$v ;; relay) relay=$v ;;
+			wired) wired=$v ;; wifi) wifi=$v ;; wifi_tcp) wtcp=$v ;; cam_nic_state) nic=$v ;; res) res=$v ;; res_detail) resd=$v ;;
+			paths) paths=$v ;; last_path_ok_up) lpo=$v ;; version) ver=$v ;;
+		esac
+	done < "$S"
+	age=$((up - ${upd:-0}))
+	if [ "$age" -gt "$STALE" ] || [ "$age" -lt 0 ]; then reason=stale-state
+	elif [ -z "$pid" ] || [ ! -d "/proc/$pid" ]; then reason=controller-not-running
+	elif [ "$healthy" = 1 ]; then code=200; reason=ok
+	else reason=${why:-unhealthy}; fi
+fi
+lpa=-1; [ -n "$lpo" ] && lpa=$((up - lpo))
+tsv=$(cat /usr/lib/tailscale-official/current.version 2>/dev/null)
+if [ "$code" = 200 ]; then st="200 OK"; else st="503 Service Unavailable"; fi
+printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n' "$st"
+[ "$REQUEST_METHOD" = HEAD ] && exit 0
+clean() { printf '%s' "$1" | tr -cd 'A-Za-z0-9 .:/_,+-'; }
+printf '{"healthy":%s,"reason":"%s","mode":"%s","forwarding_paths":"%s","powerline":"%s","wifi":"%s","wifi_tcp":"%s","relay":"%s","camera_nic":"%s","cameras":"%s/%s","camera_detail":"%s","resources":"%s","resource_detail":"%s","state_age_s":%s,"last_healthy_age_s":%s,"controller_version":"%s","tailscale_version":"%s"}\n' \
+	"$([ "$code" = 200 ] && echo true || echo false)" "$(clean "$reason")" "$(clean "$mode")" "$(clean "$paths")" \
+	"$(clean "$wired")" "$(clean "$wifi")" "$(clean "$wtcp")" "$(clean "$relay")" "$(clean "$nic")" "$(clean "$cu")" "$(clean "$ct")" "$(clean "$cdet")" \
+	"$(clean "$res")" "$(clean "$resd")" "$age" "$lpa" "$(clean "$ver")" "$(clean "$tsv")"

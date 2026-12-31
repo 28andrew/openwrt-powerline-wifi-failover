@@ -1,0 +1,7 @@
+# Wake camfailover so it re-checks bridge membership / relayd immediately after
+# netifd or device events (e.g. "ifup lan" re-adds eth0 to br-lan).
+# Sourced by hotplug-call: must not call exit.
+if [ -s /var/run/camfailover/pid ] && read -r _cf_pid < /var/run/camfailover/pid; then
+	grep -q camfailover "/proc/$_cf_pid/cmdline" 2>/dev/null && kill -USR1 "$_cf_pid" 2>/dev/null
+fi
+unset _cf_pid

@@ -1,0 +1,6 @@
+# camhealth: port 8099 is reachable only through Tailscale (uhttpd also binds only
+# to the Tailscale IPv4; this guards against LAN hosts routing to that IP via the Pi).
+chain camhealth_guard {
+	type filter hook input priority filter - 5; policy accept;
+	tcp dport 8099 iifname != { "tailscale0", "lo" } counter drop comment "camhealth: Tailscale only"
+}

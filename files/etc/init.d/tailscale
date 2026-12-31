@@ -1,0 +1,91 @@
+#!/bin/sh /etc/rc.common
+# Tailscale using the OFFICIAL static binaries from pkgs.tailscale.com.
+#
+# This replaces the OpenWrt package (tailscale-1.104.1-r1), which lagged behind
+# a required security release. The package is removed and blocked with an apk
+# "!tailscale" world constraint, so apk / LuCI cannot silently reinstall an
+# older build over this one.
+#
+# The verified official tarball is kept compressed on flash
+# (/usr/lib/tailscale-official/current.tgz, ~38 MB) and extracted to RAM at
+# start, because the uncompressed official binaries (~73 MB) would nearly fill
+# the 87 MB overlay. /usr/sbin/tailscale{,d} are symlinks into $TS_RUN.
+#
+# Update with:  tailscale-official-update --check | tailscale-official-update
+# Based on the OpenWrt package init script (Copyright 2020 Google LLC,
+# 2021 CZ.NIC, Apache-2.0).
+
+USE_PROCD=1
+START=80
+
+TS_STORE=/usr/lib/tailscale-official
+TS_RUN=/tmp/tailscale-bin
+
+export TS_NO_LOGS_NO_SUPPORT=true
+
+ts_prepare() {
+	local want have tmp
+	want="$(cat "$TS_STORE/current.sha256" 2>/dev/null)"
+	have="$(cat "$TS_RUN/.source-sha256" 2>/dev/null)"
+	if [ -n "$want" ] && [ "$want" = "$have" ] && \
+	   [ -x "$TS_RUN/tailscaled" ] && [ -x "$TS_RUN/tailscale" ]; then
+		return 0
+	fi
+	[ -f "$TS_STORE/current.tgz" ] || {
+		logger -p daemon.err -t tailscale-init "missing $TS_STORE/current.tgz"
+		return 1
+	}
+	if [ "$(sha256sum "$TS_STORE/current.tgz" | cut -d' ' -f1)" != "$want" ]; then
+		logger -p daemon.err -t tailscale-init "checksum mismatch: $TS_STORE/current.tgz"
+		return 1
+	fi
+	tmp="$TS_RUN.new"
+	rm -rf "$tmp"; mkdir -p "$tmp"
+	tar -xzf "$TS_STORE/current.tgz" -C "$tmp" || {
+		logger -p daemon.err -t tailscale-init "extract failed"; rm -rf "$tmp"; return 1; }
+	mv "$tmp"/tailscale_*/tailscale "$tmp"/tailscale_*/tailscaled "$tmp"/ 2>/dev/null
+	rm -rf "$tmp"/tailscale_*
+	[ -x "$tmp/tailscaled" ] && [ -x "$tmp/tailscale" ] || {
+		logger -p daemon.err -t tailscale-init "tarball lacks binaries"; rm -rf "$tmp"; return 1; }
+	echo "$want" > "$tmp/.source-sha256"
+	rm -rf "$TS_RUN.old"
+	[ -d "$TS_RUN" ] && mv "$TS_RUN" "$TS_RUN.old"
+	mv "$tmp" "$TS_RUN"
+	rm -rf "$TS_RUN.old"
+	ln -sf "$TS_RUN/tailscaled" /usr/sbin/tailscaled 2>/dev/null
+	ln -sf "$TS_RUN/tailscale" /usr/sbin/tailscale 2>/dev/null
+	logger -t tailscale-init "prepared $(cat "$TS_STORE/current.version" 2>/dev/null) in $TS_RUN"
+	return 0
+}
+
+start_service() {
+	local state_file
+	local port
+	local std_err std_out
+
+	ts_prepare || return 1
+
+	config_load tailscale
+	config_get_bool std_out "settings" log_stdout 1
+	config_get_bool std_err "settings" log_stderr 1
+	config_get port "settings" port 41641
+	config_get state_file "settings" state_file /etc/tailscale/tailscaled.state
+	config_get fw_mode "settings" fw_mode nftables
+
+	/usr/sbin/tailscaled --cleanup
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/tailscaled
+	procd_set_param env TS_DEBUG_FIREWALL_MODE="$fw_mode"
+	procd_append_param env TS_NO_LOGS_NO_SUPPORT=true
+	procd_append_param command --port "$port"
+	procd_append_param command --state "$state_file"
+	procd_set_param respawn
+	procd_set_param stdout "$std_out"
+	procd_set_param stderr "$std_err"
+	procd_close_instance
+}
+
+stop_service() {
+	[ -x /usr/sbin/tailscaled ] && /usr/sbin/tailscaled --cleanup
+}

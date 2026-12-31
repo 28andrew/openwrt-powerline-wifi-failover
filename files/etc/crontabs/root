@@ -1,0 +1,1 @@
+30 3 * * 2 /usr/sbin/tailscale-official-update --auto >/dev/null 2>&1

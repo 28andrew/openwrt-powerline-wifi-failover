@@ -1,0 +1,181 @@
+#!/bin/sh
+# tailscale-official-update - narrowly scoped updater for the official
+# Tailscale static binaries used on camerabridge.
+#
+#   tailscale-official-update --check      report installed vs latest stable
+#   tailscale-official-update [VERSION]    update now (default: latest stable)
+#   tailscale-official-update --auto       weekly cron job: installs a newer stable
+#                                          release only after it has been out for
+#                                          SOAK_DAYS, and only while healthy
+#
+# Safety:
+#  * Download, SHA-256 and version checks happen in RAM (/tmp/ts-update), which
+#    is deleted afterwards.
+#  * The previous tarball is kept in RAM until the new version is proven
+#    (BackendState=Running with the same IPv4 within 150 s), else it is restored.
+#  * Flash holds only one tarball; if space is tight the old one is removed
+#    before the new one is written (the rollback copy stays in RAM).
+#  * Never touches dropbear (LAN SSH), networking or camera forwarding.
+#  * The only extra flash file is $SEEN (one line, rewritten only when a new
+#    release first appears).  Progress/errors: logread -e tailscale-update
+#
+# Test-only environment variables: TSU_LATEST (pretend latest version),
+# TSU_FORCE=1 (reinstall same version), TSU_LOWSPACE=1 (force in-place path).
+
+STORE=/usr/lib/tailscale-official
+WORK=/tmp/ts-update
+SEEN=$STORE/seen
+SOAK_DAYS=7
+ARCH=arm64
+BASE=https://pkgs.tailscale.com/stable
+LOCK=/var/lock/tailscale-update.lock
+
+log() { logger -t tailscale-update "$*"; echo "$*"; }
+die() { logger -p daemon.err -t tailscale-update "$*"; echo "ERROR: $*" >&2; exit 1; }
+
+current="$(cat "$STORE/current.version" 2>/dev/null)"
+
+latest_version() {
+	if [ -n "$TSU_LATEST" ]; then echo "$TSU_LATEST"; return; fi
+	wget -q -T 20 -O - "$BASE/?mode=json" | jsonfilter -e '@.TarballsVersion'
+}
+ts_state() { tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState'; }
+valid_version() { case "$1" in ''|*[!0-9.]*) return 1 ;; esac; return 0; }
+newer() { # $1 newer than $2 ?
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		n = split(a, x, "."); m = split(b, y, "."); k = (n > m) ? n : m
+		for (i = 1; i <= k; i++) { if ((x[i] + 0) > (y[i] + 0)) exit 0; if ((x[i] + 0) < (y[i] + 0)) exit 1 }
+		exit 1 }'
+}
+
+if [ "$1" = "--check" ]; then
+	latest="$(latest_version)"
+	valid_version "$latest" || die "could not query $BASE"
+	echo "installed: ${current:-unknown}   latest stable: $latest"
+	[ -f "$SEEN" ] && echo "auto-update: $(cut -d' ' -f1 "$SEEN") first seen $(date -d @"$(cut -d' ' -f2 "$SEEN")" 2>/dev/null)"
+	[ "$current" = "$latest" ] && { echo "up to date"; exit 0; }
+	echo "update available (run: tailscale-official-update)"; exit 10
+fi
+
+if [ "$1" = "--auto" ]; then
+	# conservative gates: never update an unhealthy node or without LAN SSH
+	[ "$(date +%Y)" -ge 2026 ] || { log "auto: system clock not set - skipping"; exit 0; }
+	pidof dropbear >/dev/null || { log "auto: LAN SSH (dropbear) not running - skipping"; exit 0; }
+	[ "$(ts_state)" = Running ] || { log "auto: tailscale not Running - skipping (needs manual attention)"; exit 0; }
+	mem=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+	[ "${mem:-0}" -ge 400000 ] || { log "auto: less than 400 MB RAM available - skipping"; exit 0; }
+	latest="$(latest_version)"
+	valid_version "$latest" || { log "auto: could not query $BASE - skipping"; exit 0; }
+	if ! newer "$latest" "$current"; then
+		[ -f "$SEEN" ] && rm -f "$SEEN"
+		exit 0
+	fi
+	now=$(date +%s); sv=""; st=""
+	[ -f "$SEEN" ] && read -r sv st < "$SEEN"
+	if [ "$sv" != "$latest" ]; then
+		echo "$latest $now" > "$SEEN"
+		log "auto: $latest available (installed $current); installing after a ${SOAK_DAYS}-day soak"
+		exit 0
+	fi
+	case "$st" in ''|*[!0-9]*) echo "$latest $now" > "$SEEN"; exit 0 ;; esac
+	age=$(( (now - st) / 86400 ))
+	[ "$age" -ge "$SOAK_DAYS" ] || exit 0
+	log "auto: installing $latest (published for ${age} days)"
+	exec "$0" "$latest"
+fi
+
+if [ "$1" != "--detached" ]; then
+	exec 8> "$LOCK"
+	flock -n 8 || die "another update is running"
+	want="${1:-$(latest_version)}"
+	valid_version "$want" || die "bad or unknown target version '$want'"
+	[ "$want" = "$current" ] && [ -z "$TSU_FORCE" ] && { echo "already at $want"; exit 0; }
+	rm -rf "$WORK"; mkdir -p "$WORK" || die "cannot create $WORK"
+	f="tailscale_${want}_${ARCH}.tgz"
+	log "downloading $f"
+	wget -q -T 120 -O "$WORK/$f" "$BASE/$f" || { rm -rf "$WORK"; die "download failed"; }
+	wget -q -T 20 -O "$WORK/$f.sha256" "$BASE/$f.sha256" || { rm -rf "$WORK"; die "checksum download failed"; }
+	sum="$(sha256sum "$WORK/$f" | cut -d' ' -f1)"
+	[ "$sum" = "$(tr -d ' \n' < "$WORK/$f.sha256")" ] || { rm -rf "$WORK"; die "SHA-256 mismatch for $f"; }
+	mkdir -p "$WORK/x" && tar -xzf "$WORK/$f" -C "$WORK/x" || { rm -rf "$WORK"; die "extract failed"; }
+	v="$("$WORK"/x/tailscale_*/tailscaled --version 2>/dev/null | head -1)"
+	rm -rf "$WORK/x"
+	[ "$v" = "$want" ] || { rm -rf "$WORK"; die "tarball reports version '$v', expected '$want'"; }
+	echo "$sum" > "$WORK/new.sha256"; echo "$want" > "$WORK/new.version"
+	mv "$WORK/$f" "$WORK/new.tgz"; rm -f "$WORK/$f.sha256"
+	log "verified $want (sha256 $sum); restarting tailscaled in background (LAN SSH unaffected)"
+	flock -u 8
+	setsid env TSU_LOWSPACE="$TSU_LOWSPACE" "$0" --detached </dev/null >/dev/null 2>&1 8>&- &
+	echo "Running detached. Check with: logread -e tailscale-update"
+	exit 0
+fi
+
+# ---- detached phase ----
+exec 8> "$LOCK"
+i=0
+until flock -n 8; do # BusyBox flock has no -w: bounded retry
+	i=$((i + 1))
+	[ $i -ge 30 ] && { rm -rf "$WORK"; die "could not get update lock"; }
+	sleep 1
+done
+old_ip="$(tailscale ip -4 2>/dev/null | head -1)"
+cp "$STORE/current.tgz" "$WORK/rollback.tgz" 2>/dev/null || { rm -rf "$WORK"; die "cannot keep a rollback copy in RAM - aborting"; }
+cp "$STORE/current.sha256" "$WORK/rollback.sha256"
+cp "$STORE/current.version" "$WORK/rollback.version"
+
+install_set() { # $1 = new|rollback  - writes exactly one tarball to flash
+	local need free cur
+	need=$(( $(wc -c < "$WORK/$1.tgz") / 1024 + 2048 ))   # tarball + 2 MB margin
+	free=$(df -k "$STORE" | awk 'NR==2 {print $4}')
+	cur=0; [ -f "$STORE/current.tgz" ] && cur=$(( $(wc -c < "$STORE/current.tgz") / 1024 ))
+	rm -f "$STORE/current.tgz.tmp"
+	if [ "$free" -ge "$need" ] && [ -z "$TSU_LOWSPACE" ]; then
+		cp "$WORK/$1.tgz" "$STORE/current.tgz.tmp" || { rm -f "$STORE/current.tgz.tmp"; return 1; }
+	elif [ $((free + cur)) -ge "$need" ]; then
+		log "flash space is tight (${free}k free): replacing in place, previous version kept in RAM"
+		rm -f "$STORE/current.tgz"
+		if ! cp "$WORK/$1.tgz" "$STORE/current.tgz.tmp"; then
+			rm -f "$STORE/current.tgz.tmp"
+			cp "$WORK/rollback.tgz" "$STORE/current.tgz"; sync
+			return 1
+		fi
+	else
+		log "not enough flash space: ${free}k free + ${cur}k current < ${need}k needed"
+		return 1
+	fi
+	cp "$WORK/$1.sha256" "$STORE/current.sha256.tmp" && cp "$WORK/$1.version" "$STORE/current.version.tmp" && \
+	mv -f "$STORE/current.tgz.tmp" "$STORE/current.tgz" && \
+	mv -f "$STORE/current.sha256.tmp" "$STORE/current.sha256" && \
+	mv -f "$STORE/current.version.tmp" "$STORE/current.version" && sync
+}
+
+wait_ok() {
+	local i=0 ip
+	while [ $i -lt 150 ]; do
+		if [ "$(ts_state)" = "Running" ]; then
+			ip="$(tailscale ip -4 2>/dev/null | head -1)"
+			[ -n "$ip" ] && { [ -z "$old_ip" ] || [ "$ip" = "$old_ip" ]; } && return 0
+		fi
+		sleep 5; i=$((i + 5))
+	done
+	return 1
+}
+
+if ! install_set new; then
+	log "install failed; previous version left in place"
+	rm -rf "$WORK"; exit 1
+fi
+/etc/init.d/tailscale restart
+if wait_ok; then
+	log "SUCCESS: now $(tailscale version | head -1), state Running, ip $(tailscale ip -4 | head -1)"
+	rm -f "$SEEN"; rm -rf "$WORK"
+	exit 0
+fi
+log "new version not healthy after 150 s; ROLLING BACK"
+if install_set rollback && /etc/init.d/tailscale restart && wait_ok; then
+	log "rollback OK: $(tailscale version | head -1)"
+else
+	log "rollback ALSO unhealthy - use LAN SSH (ssh to its LAN address) or the powerline link-local path"
+fi
+rm -rf "$WORK"
+exit 1

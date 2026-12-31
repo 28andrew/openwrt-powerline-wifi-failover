@@ -1,0 +1,37 @@
+#!/bin/sh
+# Wait for the Tailscale IPv4 (from "tailscale ip -4"), serve /health and /live
+# on <tailscale-ip>:8099 only, and rebind if the Tailscale address changes.
+PORT=8099
+DOC=/usr/libexec/camhealth/www
+has_ip() { ip -4 addr show dev tailscale0 2>/dev/null | grep -q "inet $1/"; }
+ts_ip() { tailscale ip -4 2>/dev/null | head -n 1; }
+
+IP=""
+while :; do
+	IP=$(ts_ip)
+	[ -n "$IP" ] && has_ip "$IP" && break
+	sleep 15
+done
+# a previous instance killed with SIGKILL may have left its uhttpd behind
+for p in $(pgrep -f "uhttpd -f -p .*:$PORT"); do kill "$p" 2>/dev/null; done
+sleep 1
+uhttpd -f -p "$IP:$PORT" -h "$DOC" -x /cgi-bin \
+	-y /health=/cgi-bin/health -y /live=/cgi-bin/live -y /powerline=/cgi-bin/powerline \
+	-n 3 -N 16 -t 5 -T 10 -k 0 -D -S &
+UH=$!
+trap 'kill $UH 2>/dev/null; wait $UH 2>/dev/null; exit 0' TERM INT
+logger -t camhealth "serving http://$IP:$PORT/health (uhttpd pid $UH)"
+gone=0
+while :; do
+	sleep 30 & wait $!
+	kill -0 "$UH" 2>/dev/null || { logger -t camhealth "uhttpd exited - procd will restart the service"; exit 1; }
+	if has_ip "$IP"; then gone=0; else gone=$((gone + 30)); fi
+	if [ "$gone" -ge 120 ]; then
+		NEW=$(ts_ip)
+		if [ -n "$NEW" ] && [ "$NEW" != "$IP" ]; then
+			logger -t camhealth "Tailscale IPv4 changed $IP -> $NEW - rebinding"
+			kill "$UH"; wait "$UH" 2>/dev/null; exit 1
+		fi
+		gone=0 # same address, tailscale0 just down/restarting: the bound socket resumes when it returns
+	fi
+done

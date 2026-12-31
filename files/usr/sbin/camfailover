@@ -1,0 +1,1449 @@
+#!/bin/sh
+# camfailover - powerline (eth0) primary / Wi-Fi relayd fallback controller
+# for the "camerabridge" Raspberry Pi (OpenWrt 25.12, BusyBox ash).
+#
+#   camfailover status            current mode, health, cameras, recent history
+#   camfailover history [N]       RAM history (transitions, failures, recoveries)
+#   camfailover log               controller lines from the syslog ring buffer
+#   camfailover force wired|wifi [MIN]   diagnostic override (default 60 min)
+#   camfailover auto              clear override
+#   camfailover simulate wired-fail|relay-stall|unhealthy SECONDS
+#   camfailover simulate clear
+#   camfailover restart           restart the controller service
+#   camfailover disable           stop + disable at boot + restore plain wired bridge
+#   camfailover enable            enable at boot + start
+#   camfailover daemon            (used by procd)
+#
+# Design notes: see README.md in the repository
+# Invariant: at most ONE camera forwarding path. WIRED = eth0 bridged into
+# br-lan, no relayd, routed br-lan<->wifi forwarding dropped by nft.
+# WIFI = eth0 detached, one relayd (br-lan <-> phy0-sta0).
+# Controller stopped = plain netifd wired bridge (the original known-good setup).
+
+VERSION=1.1.0
+RUN=/var/run/camfailover
+STATE=$RUN/state
+HIST=$RUN/history
+PIDF=$RUN/pid
+LOCKF=/var/lock/camfailover.lock
+PERSIST=/etc/camfailover
+REBOOTLOG=$PERSIST/reboots
+NFT_TABLE=camfailover
+TICK=2
+
+# ------------------------------------------------------------------ helpers
+now() { read -r NOW _ < /proc/uptime; NOW=${NOW%%.*}; }
+ts() { date '+%F %T'; }
+
+hist() {
+	echo "$(ts) $*" >> "$HIST"
+	HLINES=$((${HLINES:-0} + 1))
+	if [ "$HLINES" -ge 400 ]; then
+		tail -n 200 "$HIST" > "$HIST.t" && mv -f "$HIST.t" "$HIST"
+		HLINES=200
+	fi
+}
+log()  { logger -t camfailover -p daemon.notice -- "$*"; hist "$*"; }
+warn() { logger -t camfailover -p daemon.warning -- "$*"; hist "WARN $*"; }
+err()  { logger -t camfailover -p daemon.err -- "$*"; hist "ERROR $*"; }
+# rl KEY SECONDS log|warn|err message...   (rate-limited logging)
+rl() {
+	local k=$1 s=$2 f=$3 last
+	shift 3
+	eval "last=\${RL_$k:-}"
+	now
+	if [ -z "$last" ] || [ $((NOW - last)) -ge "$s" ]; then
+		eval "RL_$k=$NOW"
+		$f "$*"
+	fi
+}
+
+# procd service watchdog (init script: procd_set_param watchdog 1 300): procd
+# restarts the controller if it has not checked in for 300 s, i.e. it is stuck
+# in a command. It checks in at the top of every loop and inside the long Wi-Fi
+# driver reload; normal iterations take < 60 s even with 30 s ubus timeouts.
+# (The hardware watchdog only covers a hung kernel or procd, not this script.)
+wd_ping() {
+	now
+	[ "$NOW" -ge "${SWD_NEXT:-0}" ] || return 0
+	SWD_NEXT=$((NOW + 10))
+	ubus -t 5 call service watchdog '{"name":"camfailover","instance":"instance1"}' >/dev/null 2>&1
+}
+# run_bounded SECONDS CMD...  -> 0 when CMD finished (any exit status); 1 if it
+# is still running after SECONDS (left running, pid in BOUNDED_PID).
+# BusyBox ash reaps finished background jobs itself, so kill -0 fails once done.
+run_bounded() {
+	local lim=$1 i=0
+	shift
+	"$@" >/dev/null 2>&1 &
+	BOUNDED_PID=$!
+	while kill -0 "$BOUNDED_PID" 2>/dev/null; do
+		grep -q '^State:[[:space:]]*Z' "/proc/$BOUNDED_PID/status" 2>/dev/null && break
+		[ "$i" -ge "$lim" ] && return 1
+		sleep 1
+		i=$((i + 1))
+	done
+	wait "$BOUNDED_PID" 2>/dev/null
+	BOUNDED_PID=""
+	return 0
+}
+
+sysread() { # FILE VAR DEFAULT
+	local _v=$3
+	[ -r "$1" ] && read -r _v < "$1" 2>/dev/null
+	[ -z "$_v" ] && _v=$3
+	eval "$2=\$_v"
+}
+ifexists() { [ -n "$1" ] && [ -d "/sys/class/net/$1" ]; }
+has_carrier() { local c; sysread "/sys/class/net/$1/carrier" c 0; [ "$c" = 1 ]; }
+in_bridge() { [ -n "$1" ] && [ -e "/sys/class/net/$BR/brif/$1" ]; }
+ifidx() { sysread "/sys/class/net/$1/ifindex" "$2" ""; }
+admin_up() { local f; sysread "/sys/class/net/$1/flags" f 0; [ $((f & 1)) = 1 ]; }
+is_promisc() { local f; sysread "/sys/class/net/$1/flags" f 0; [ $((f & 256)) = 256 ]; }
+# Keep the brcmfmac Wi-Fi relay-friendly: firmware ARP offload OFF (it answers
+# or drops ARP requests in the chip, so relayd never sees the NVR's ARP requests
+# for camera IPs) and power save off (latency spikes).
+# ARP offload is switched off directly in the firmware through the driver's
+# nl80211 vendor command (Broadcom OUI 0x001018, subcmd 1 = raw firmware dcmd;
+# needs iw-full). Promiscuous mode - the only other way, as the driver disables
+# ARP offload on promisc - is no longer used: brcmfmac reacted badly to it
+# (set before association -> no scans; and ~30 s after switching it
+# on, all non-ICMP traffic over Wi-Fi was lost for ~13 min, twice). The driver
+# re-enables ARP offload whenever the interface's multicast list changes, so it
+# is checked every 2 s in a fallback, every 15 s otherwise, and at relay start.
+VND_GET_ARPOL="0x06 0x01 0x00 0x00 0x0f 0x00 0x00 0x00 0x14 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x61 0x72 0x70 0x5f 0x6f 0x6c 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00"
+VND_SET_ARPOL0="0x07 0x01 0x00 0x00 0x0b 0x00 0x00 0x00 0x14 0x00 0x00 0x00 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x61 0x72 0x70 0x5f 0x6f 0x6c 0x00 0x00 0x00 0x00 0x00"
+VND_SET_ARPOE0="0x07 0x01 0x00 0x00 0x0a 0x00 0x00 0x00 0x14 0x00 0x00 0x00 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x61 0x72 0x70 0x6f 0x65 0x00 0x00 0x00 0x00 0x00"
+arpol_get() { # prints the firmware's arp_ol value as 8 hex digits, empty on failure
+	iw dev "$WIFI_IF" vendor recv 0x001018 0x1 $VND_GET_ARPOL 2>/dev/null | awk '$1 == "vendor" && $2 == "response:" {print $7 $8 $9 $10; exit}'
+}
+arpol_enforce() { # $1 = force: check now regardless of schedule
+	local v
+	now
+	[ "$1" = force ] || [ "$NOW" -ge "${ARPOL_NEXT:-0}" ] || return 0
+	if [ "$MODE" = WIFI ]; then ARPOL_NEXT=$((NOW + 2)); else ARPOL_NEXT=$((NOW + 15)); fi
+	v=$(arpol_get)
+	if [ -z "$v" ]; then
+		ARPOL_FAILS=$((${ARPOL_FAILS:-0} + 1))
+		if [ "$ARPOL_FAILS" -ge 3 ]; then
+			ARP_CTL=promisc
+			warn "firmware vendor command failed 3 times (iw-full missing?) - falling back to promiscuous mode to disable ARP offload"
+		fi
+		return 1
+	fi
+	ARPOL_FAILS=0
+	[ "$v" = 00000000 ] && return 0
+	iw dev "$WIFI_IF" vendor send 0x001018 0x1 $VND_SET_ARPOL0 >/dev/null 2>&1
+	iw dev "$WIFI_IF" vendor send 0x001018 0x1 $VND_SET_ARPOE0 >/dev/null 2>&1
+	if [ "$(arpol_get)" = 00000000 ]; then
+		rl arpol 3600 log "disabled brcmfmac ARP offload (was 0x$v) via firmware vendor command - relayd proxy ARP"
+	else
+		rl arpolf 300 warn "could not disable brcmfmac ARP offload via vendor command (arp_ol=0x$v)"
+	fi
+}
+wifi_harden() {
+	ifexists "$WIFI_IF" || return 0
+	now
+	[ -n "$ARP_CTL" ] || ARP_CTL=vendor
+	if [ "$ARP_CTL" = vendor ]; then
+		if is_promisc "$WIFI_IF"; then
+			ip link set "$WIFI_IF" promisc off && log "promiscuous mode off on $WIFI_IF (ARP offload is controlled by firmware command instead)"
+		fi
+		wifi_ready && arpol_enforce "$1"
+	else
+		# fallback: promiscuous mode, switched on once 5 s after Wi-Fi is connected
+		if ! wifi_ready; then
+			WIFI_READY_SINCE=""
+			if is_promisc "$WIFI_IF"; then
+				ip link set "$WIFI_IF" promisc off && rl promiscoff 600 log "Wi-Fi not connected - promiscuous mode off until it reconnects"
+			fi
+			return 0
+		fi
+		[ -n "$WIFI_READY_SINCE" ] || WIFI_READY_SINCE=$NOW
+		if ! is_promisc "$WIFI_IF" && [ $((NOW - WIFI_READY_SINCE)) -ge 5 ]; then
+			ip link set "$WIFI_IF" promisc on && rl promisc 3600 log "enabled promiscuous mode on $WIFI_IF (fallback: disables brcmfmac ARP offload)"
+		fi
+	fi
+	if [ "$1" = ps ]; then
+		case "$(iw dev "$WIFI_IF" get power_save 2>/dev/null)" in
+			*on*) iw dev "$WIFI_IF" set power_save off 2>/dev/null && rl wifips 3600 warn "Wi-Fi power save was on - turned it off" ;;
+		esac
+	fi
+}
+
+# TCP probe over Wi-Fi.  The relay check (ICMP from the Pi via br-lan) and the
+# NVR's pings all passed while TCP over Wi-Fi was dead, so a TCP transfer to the
+# gateway's web UI (HTTP) is the end-to-end check for the Wi-Fi
+# leg.  3 consecutive failures while the gateway still answers ARP = firmware
+# wedge -> Wi-Fi driver reload (the remedy that clears brcmfmac state), at most
+# every 15 min.  Runs every 30 s on the powerline, every 10 s during a fallback.
+wifi_tcp_check() {
+	if ! wifi_ready; then TCP_FAILS=0; WIFI_TCP=n/a; return; fi
+	now
+	if wget -q -T 5 --no-check-certificate -O /dev/null "http://$GW/" 2>/dev/null; then
+		[ "${TCP_FAILS:-0}" -ge 1 ] && log "TCP over Wi-Fi working again (after $TCP_FAILS failed probes)"
+		TCP_FAILS=0; WIFI_TCP=ok
+		return
+	fi
+	TCP_FAILS=$((${TCP_FAILS:-0} + 1)); WIFI_TCP="failing-$TCP_FAILS"
+	warn "TCP probe over Wi-Fi to $GW failed ($TCP_FAILS in a row)"
+	[ "$TCP_FAILS" -ge 3 ] || return
+	if ! dad "$WIFI_IF" "$GW"; then
+		rl tcpgw 300 warn "TCP over Wi-Fi failing but gateway does not answer ARP either - not a local wedge, no action"
+		return
+	fi
+	if [ $((NOW - ${TCP_RELOAD_LAST:--99999})) -ge 900 ]; then
+		TCP_RELOAD_LAST=$NOW; TCP_FAILS=0
+		wifi_driver_reload "TCP over Wi-Fi dead for 3 probes while the gateway answers ARP and ping (firmware wedge)"
+	fi
+}
+
+# ARP duplicate-address-detection probe: sender IP 0.0.0.0, so no temporary
+# address, no route and no ARP-cache pollution.  Replies are unicast to the
+# probing interface's MAC, so they can only arrive through that interface.
+dad() {
+	case "$(arping -D -I "$1" -c 1 -w 1 "$2" 2>/dev/null)" in
+		*"Received "[1-9]*) return 0 ;;
+	esac
+	return 1
+}
+
+sim() { # NAME -> 0 while a test flag is active (RAM only, auto-expires)
+	local f="$RUN/sim_$1" exp=""
+	[ -f "$f" ] || return 1
+	read -r exp < "$f" 2>/dev/null
+	now
+	if [ -n "$exp" ] && [ "$NOW" -lt "$exp" ]; then return 0; fi
+	rm -f "$f"
+	return 1
+}
+
+cfg() { local v; v=$(uci -q get "camfailover.main.$1") && echo "$v" || echo "$2"; }
+
+load_config() {
+	WIRED_IF=$(cfg wired_if eth0)
+	BR=$(cfg bridge br-lan)
+	WIFI_IF=$(cfg wifi_if phy0-sta0)
+	RADIO=$(cfg radio radio0)
+	SSID=$(cfg ssid "")
+	GW=$(cfg gateway 192.168.1.1)
+	CAM_MAC=$(cfg cam_nic_mac "")
+	CAM_USB=$(cfg cam_nic_usb_path 2-1)
+	CAM_USB_ID=$(cfg cam_nic_usb_id 0bda:8153)
+	CAM_USB2=$(cfg cam_nic_force_usb2 1)
+	CAMERAS=$(cfg camera "")
+	CHECK=$(cfg check_interval 4)
+	FAILN=$(cfg fail_count 3)
+	RECOVER=$(cfg recover_secs 30)
+	HEALTH_MIN=$(cfg health_min_cameras 3)
+	ALLOW_REBOOT=$(cfg allow_reboot 1)
+	REBOOT_MIN_UPTIME=$(cfg reboot_min_uptime 1800)
+	REBOOT_MIN_GAP=$(cfg reboot_min_interval 21600)
+	REBOOT_MAX_DAY=$(cfg reboot_max_per_day 2)
+	ANNOUNCE_IP=$(cfg announce_ip "")
+	CAMS_TOTAL=0
+	for _c in $CAMERAS; do CAMS_TOTAL=$((CAMS_TOTAL + 1)); done
+	[ "$HEALTH_MIN" -gt "$CAMS_TOTAL" ] && HEALTH_MIN=$CAMS_TOTAL
+}
+
+# ------------------------------------------------------------- camera NIC
+nic_matches() { local a; sysread "/sys/class/net/$1/address" a ""; [ "$a" = "$CAM_MAC" ]; }
+find_cam_nic() { # locate the USB NIC by MAC (its name may change after re-enumeration)
+	local d n a
+	CAM_IF=""
+	for d in /sys/class/net/*; do
+		n=${d##*/}
+		case "$n" in "$BR"|"$WIRED_IF"|lo|br-*|tailscale*|phy*) continue ;; esac
+		sysread "$d/address" a ""
+		[ "$a" = "$CAM_MAC" ] && { CAM_IF=$n; return 0; }
+	done
+	return 1
+}
+# USB location of the camera adapter. It moves (USB 3 port 2-1 <-> its USB 2.0
+# companion 1-1.x after a port reset), so find it via the netdev if present,
+# else as the only USB device with the configured vendor:product id.
+cam_usb_locate() {
+	local d v p n=0 found=""
+	if [ -n "$CAM_IF" ] && [ -e "/sys/class/net/$CAM_IF/device" ]; then
+		d=$(readlink -f "/sys/class/net/$CAM_IF/device/.." 2>/dev/null)
+		[ -n "$d" ] && [ -f "$d/idVendor" ] && { CAM_USB=${d##*/}; return 0; }
+	fi
+	for d in /sys/bus/usb/devices/*; do
+		[ -f "$d/idVendor" ] || continue
+		sysread "$d/idVendor" v ""; sysread "$d/idProduct" p ""
+		[ "$v:$p" = "$CAM_USB_ID" ] && { n=$((n + 1)); found=${d##*/}; }
+	done
+	[ "$n" = 1 ] && { CAM_USB=$found; return 0; }
+	return 1
+}
+usb_present() {
+	local p v="" d=""
+	cam_usb_locate
+	p="/sys/bus/usb/devices/$CAM_USB"
+	sysread "$p/idVendor" v ""; sysread "$p/idProduct" d ""
+	[ "$v:$d" = "$CAM_USB_ID" ]
+}
+# The RTL8153 on the Pi 4's USB 3 (SuperSpeed) port stalled twice within 15 min
+# of relay load ("Rx status -75", chip then unresponsive). USB 2.0
+# (480 Mbit/s, ~20x what the cameras need) is the usual cure for r8152 on the
+# Pi 4, and SuperSpeed noise also degrades the 2.4 GHz Wi-Fi next to it. So the
+# SuperSpeed lanes of the adapter's port are disabled; it then connects through
+# the USB 2.0 companion port. Undone automatically if the adapter does not
+# reappear within 30 s.
+usb_force_hs() {
+	local d sp port
+	[ "$CAM_USB2" = 1 ] && [ -z "$USB_HS_FAILED" ] || return 0
+	cam_usb_locate || return 0
+	d=/sys/bus/usb/devices/$CAM_USB
+	sysread "$d/speed" sp 0
+	case "$sp" in 5000|10000|20000) ;; *) return 0 ;; esac
+	port=$(readlink -f "$d/port" 2>/dev/null)
+	[ -n "$port" ] && [ -w "$port/disable" ] || return 0
+	warn "camera adapter $CAM_USB is on USB 3 (${sp} Mbit/s) - disabling SuperSpeed on ${port##*/} so it runs at USB 2.0"
+	echo 1 > "$port/disable"
+	now; USB_SS_PORT=$port; USB_SS_AT=$NOW
+}
+# Link-level reset of the adapter's hub port (disable/enable). Re-initialises a
+# wedged r8152 - after such a stall a re-authorize left the chip
+# answering "Unknown version 0x0000", a port reset brought it back.
+usb_port_reset() {
+	local port
+	usb_present || { err "refusing USB port reset: no $CAM_USB_ID device found"; return 1; }
+	port=$(readlink -f "/sys/bus/usb/devices/$CAM_USB/port" 2>/dev/null)
+	if [ -z "$port" ] || [ ! -w "$port/disable" ]; then
+		usb_reauth "$1 (no port control for $CAM_USB)"; return
+	fi
+	warn "USB port reset of $CAM_USB via ${port##*/} ($CAM_USB_ID only): $1"
+	echo 1 > "$port/disable"; sleep 2
+	# keep SuperSpeed off if that is the policy (adapter falls back to USB 2.0)
+	[ "$port" = "$USB_SS_PORT" ] || echo 0 > "$port/disable"
+	N_USB_RESET=$((N_USB_RESET + 1))
+}
+tx_packets() { local t; sysread "/sys/class/net/$CAM_IF/statistics/tx_packets" t 0; echo "$t"; }
+rx_packets() { local t; sysread "/sys/class/net/$CAM_IF/statistics/rx_packets" t 0; echo "$t"; }
+
+# ------------------------------------------------------------------ Wi-Fi
+wifi_refresh() {
+	local t next=0
+	WIFI_IP=""; WIFI_OPER=down
+	ifexists "$WIFI_IF" || return
+	sysread "/sys/class/net/$WIFI_IF/operstate" WIFI_OPER down
+	for t in $(ip -4 addr show dev "$WIFI_IF" 2>/dev/null); do
+		if [ "$next" = 1 ]; then WIFI_IP=${t%/*}; break; fi
+		[ "$t" = inet ] && next=1
+	done
+}
+wifi_ready() { [ "$WIFI_OPER" = up ] && [ -n "$WIFI_IP" ]; }
+
+wifi_bounce() {
+	now
+	N_WIFI_BOUNCE=$((N_WIFI_BOUNCE + 1))
+	warn "Wi-Fi reconnect via netifd (radio $RADIO down/up): $1"
+	ubus call network.wireless down "{\"device\":\"$RADIO\"}" >/dev/null 2>&1
+	sleep 3
+	ubus call network.wireless up "{\"device\":\"$RADIO\"}" >/dev/null 2>&1
+}
+
+mod_stuck() { # 0 while the remembered rmmod/modprobe still runs (cmdline check: PIDs wrap ~daily)
+	[ -n "$WIFI_MOD_STUCK" ] || return 1
+	case "$({ tr '\0' ' ' < "/proc/$WIFI_MOD_STUCK/cmdline"; } 2>/dev/null)" in
+		*rmmod*|*modprobe*) return 0 ;;
+	esac
+	return 1
+}
+
+wifi_driver_reload() { # validated on this Pi: clears a brcmfmac/firmware association wedge
+	local mods
+	# rmmod/modprobe normally take ~1 s; one that never returns means the driver
+	# deadlocked in the kernel. It is left running (it cannot be killed) and the
+	# controller carries on, so wired failover keeps working; only a reboot
+	# clears it (bounded by the reboot policy).
+	if mod_stuck; then
+		request_reboot wifi-driver-hung "brcmfmac rmmod/modprobe (pid $WIFI_MOD_STUCK) stuck in the kernel - driver deadlock"
+		return 1
+	fi
+	WIFI_MOD_STUCK=""
+	N_WIFI_RELOAD=$((N_WIFI_RELOAD + 1))
+	warn "Wi-Fi driver reload (brcmfmac): $1"
+	ubus call network.wireless down "{\"device\":\"$RADIO\"}" >/dev/null 2>&1
+	sleep 2
+	mods=$(lsmod 2>/dev/null | awk '/^brcmfmac_/ {print $1}')
+	wd_ping
+	if ! run_bounded 60 rmmod $mods brcmfmac; then
+		WIFI_MOD_STUCK=$BOUNDED_PID
+		err "brcmfmac rmmod still running after 60s (pid $BOUNDED_PID) - driver deadlock"
+		request_reboot wifi-driver-hung "brcmfmac rmmod stuck in the kernel - driver deadlock"
+		return 1
+	fi
+	sleep 2
+	wd_ping
+	if ! run_bounded 60 modprobe brcmfmac; then
+		WIFI_MOD_STUCK=$BOUNDED_PID
+		err "brcmfmac modprobe still running after 60s (pid $BOUNDED_PID) - driver deadlock"
+		request_reboot wifi-driver-hung "brcmfmac modprobe stuck in the kernel - driver deadlock"
+		return 1
+	fi
+	sleep 4
+	wd_ping
+	ubus call network.wireless up "{\"device\":\"$RADIO\"}" >/dev/null 2>&1
+}
+
+# Wi-Fi recovery ladder (only when wpa_supplicant/netifd have not reconnected on
+# their own; "connected" = associated AND has an IPv4 lease): 40 s -> brcmfmac
+# driver reload; +60 s -> netifd radio down/up; then alternate with backoff up to
+# 60 min.  The reload comes first because it is the remedy that works: after
+# power cycles the firmware sometimes wedges at boot (wpa_supplicant "Failed to
+# initiate sched scan", or associated but DHCP never completes) and a radio
+# down/up did not clear it, while a reload connects in ~12 s.  A reboot is only
+# considered after >= 30 min down with both remedies tried AND local-fault
+# evidence (AP visible but association keeps failing, or brcmfmac fatal errors).
+# If no AP is visible at all (router off / out of range) nothing drastic happens.
+wifi_manage() {
+	now
+	if [ -n "$WIFI_MOD_STUCK" ] && ! mod_stuck; then # a "stuck" rmmod/modprobe finished late
+		WIFI_MOD_STUCK=""
+		wifi_driver_reload "completing a driver reload whose rmmod/modprobe finished late"
+		now
+	fi
+	if wifi_ready; then
+		if [ -n "$WIFI_DOWN_SINCE" ]; then
+			log "Wi-Fi ready again after $((NOW - WIFI_DOWN_SINCE))s (ip $WIFI_IP)"
+			# BusyBox ntpd backs off while offline and was still unsynced minutes
+			# after Wi-Fi returned (no RTC: clock starts from the last /etc write)
+			/etc/init.d/sysntpd restart >/dev/null 2>&1
+		fi
+		WIFI_DOWN_SINCE=""; WIFI_NEXT_ACT=40; WIFI_ACT_N=0
+		WIFI_STATE=ready
+		return
+	fi
+	if [ -z "$WIFI_DOWN_SINCE" ]; then
+		WIFI_DOWN_SINCE=$NOW
+		warn "Wi-Fi not ready (oper=$WIFI_OPER ip=${WIFI_IP:-none}); leaving reconnection to wpa_supplicant/netifd"
+	fi
+	local down=$((NOW - WIFI_DOWN_SINCE)) ev ap gap
+	WIFI_STATE="down-${down}s"
+	[ "$down" -ge "${WIFI_NEXT_ACT:-40}" ] || return
+	# cached scan results only (wpa_supplicant keeps scanning while disconnected)
+	ev=$(iw dev "$WIFI_IF" scan dump 2>/dev/null | awk -v ssid="$SSID" '
+		/^BSS / { ms = 999999999 }
+		/last seen: [0-9]+ ms ago/ { ms = $3 + 0 }
+		/^[ \t]*SSID: / { s = $0; sub(/^[ \t]*SSID: /, "", s); if (s == ssid && ms < 120000) ok = 1 }
+		END { print ok + 0 }')
+	ap=${ev:-0}
+	WIFI_ACT_N=$((${WIFI_ACT_N:-0} + 1))
+	if [ $((WIFI_ACT_N % 2)) = 1 ]; then # reload is harmless even if the AP is really down
+		wifi_driver_reload "not associated for ${down}s, AP $( [ "$ap" = 1 ] && echo visible || echo not-visible) (attempt $WIFI_ACT_N)"
+	else
+		wifi_bounce "not associated for ${down}s, AP $( [ "$ap" = 1 ] && echo visible || echo not-visible) (attempt $WIFI_ACT_N)"
+	fi
+	case "$WIFI_ACT_N" in 1) gap=60 ;; 2) gap=120 ;; 3) gap=300 ;; 4) gap=600 ;; 5) gap=1200 ;; 6) gap=2400 ;; *) gap=3600 ;; esac
+	WIFI_NEXT_ACT=$((down + gap))
+	if [ "$down" -ge 1800 ] && [ "$WIFI_ACT_N" -ge 3 ]; then
+		if [ $((NOW - ${KL_WIFI_LAST:--99999})) -lt 3600 ] || { [ "$MODE" = WIFI ] && [ "$ap" = 1 ]; }; then
+			request_reboot wifi-driver "Wi-Fi not associated for ${down}s although the AP is visible (or brcmfmac fatal errors) after $WIFI_ACT_N netifd/driver resets"
+		fi
+	fi
+}
+
+# ----------------------------------------------------------------- relayd
+relay_alive() {
+	local p c s
+	[ -n "$RELAY_PID" ] && [ -r "/proc/$RELAY_PID/stat" ] || return 1
+	read -r p c s _ < "/proc/$RELAY_PID/stat" 2>/dev/null || return 1
+	if [ "$s" = Z ]; then wait "$RELAY_PID" 2>/dev/null; return 1; fi
+	[ "$c" = "(relayd)" ]
+}
+rules_clean() { # relayd uses pref 2 rules (lookup 1680x); remove leftovers
+	local i=0
+	while [ $i -lt 12 ] && ip rule 2>/dev/null | grep -q "lookup 1680[0-9]"; do
+		ip rule del pref 2 2>/dev/null || break
+		i=$((i + 1))
+	done
+}
+relay_stop() {
+	local p i=0
+	for p in $RELAY_PID $(pidof relayd); do kill "$p" 2>/dev/null; done
+	while [ $i -lt 3 ] && [ -n "$(pidof relayd)" ]; do sleep 1; i=$((i + 1)); done
+	for p in $(pidof relayd); do kill -9 "$p" 2>/dev/null; done
+	[ -n "$RELAY_PID" ] && wait "$RELAY_PID" 2>/dev/null
+	RELAY_PID=""
+	rules_clean
+}
+relay_start() {
+	wifi_ready || return 1
+	ifexists "$BR" || return 1
+	if in_bridge "$WIRED_IF"; then # never two paths
+		ip link set "$WIRED_IF" nomaster
+		in_bridge "$WIRED_IF" && { err "cannot detach $WIRED_IF - refusing to start relayd"; return 1; }
+	fi
+	[ -n "$(pidof relayd)" ] && relay_stop
+	rules_clean
+	wifi_harden force
+	ifidx "$BR" RELAY_BR_IDX
+	ifidx "$WIFI_IF" RELAY_WIFI_IDX
+	RELAY_IP=$WIFI_IP
+	/usr/sbin/relayd -I "$BR" -I "$WIFI_IF" -L "$RELAY_IP" -B -D </dev/null >/dev/null 2>&1 9>&- &
+	RELAY_PID=$!
+	now
+	RELAY_STARTED=$NOW; RELAY_DP_FAILS=0; RELAY_VERIFIED=0
+	N_RELAY_START=$((N_RELAY_START + 1))
+	return 0
+}
+relay_struct() {
+	local b w
+	relay_alive || { RELAY_DETAIL=not-running; return 1; }
+	ifidx "$BR" b; ifidx "$WIFI_IF" w
+	if [ "$b" != "$RELAY_BR_IDX" ] || [ "$w" != "$RELAY_WIFI_IDX" ]; then RELAY_DETAIL=interface-recreated; return 1; fi
+	[ "$WIFI_IP" = "$RELAY_IP" ] || { RELAY_DETAIL=wifi-address-changed; return 1; }
+	return 0
+}
+# End-to-end-ish data-plane check without touching the router:
+#  - relayd policy rules present for both interfaces
+#  - every camera that answers ARP on br-lan has a relayd host route via br-lan
+#  - at least one camera answers ICMP from the Pi through relayd's routing
+#    (table 16800 via br-lan; fails if relayd lost the route, because the main
+#    table would send it out Wi-Fi where nobody answers)
+relay_dataplane() { # 0 ok / 1 fail / 2 inconclusive
+	local rules routes c ok=0 missing=""
+	if sim relay_stall; then RELAY_DETAIL=simulated-stall; return 1; fi
+	[ -n "$CAMS_ALIVE" ] || { RELAY_DETAIL=no-camera-answering-arp; return 2; }
+	rules=$(ip rule 2>/dev/null)
+	case "$rules" in *"iif $WIFI_IF lookup 1680"*) ;; *) RELAY_DETAIL=policy-rules-missing; return 1 ;; esac
+	case "$rules" in *"iif $BR lookup 1680"*) ;; *) RELAY_DETAIL=policy-rules-missing; return 1 ;; esac
+	routes=$(ip route show table all 2>/dev/null)
+	for c in $CAMS_ALIVE; do
+		case "$routes" in *"$c dev $BR table 1680"*) ;; *) missing="$missing ${c##*.}" ;; esac
+	done
+	[ -z "$missing" ] || { RELAY_DETAIL="host-route-missing:${missing# }"; RELAY_DETAIL=$(echo "$RELAY_DETAIL" | tr ' ' ','); return 1; }
+	for c in $CAMS_ALIVE; do
+		ping -c 1 -W 1 "$c" >/dev/null 2>&1 && { ok=1; break; }
+	done
+	[ "$ok" = 1 ] || { RELAY_DETAIL=camera-icmp-via-relay-failed; return 1; }
+	RELAY_DETAIL=ok
+	return 0
+}
+
+relay_manage() { # WIFI mode only
+	now
+	if ! wifi_ready; then
+		if [ -n "$RELAY_PID" ] || [ -n "$(pidof relayd)" ]; then
+			warn "Wi-Fi not ready - stopping relayd until it is"
+			relay_stop
+		fi
+		# relayd exits on interface events; that is not a crash loop
+		RELAY_BACKOFF=5; RELAY_LAST_START=""; RELAY_NEXT_START=0
+		RELAY_STATE=waiting-for-wifi
+		return
+	fi
+	if ! relay_struct; then
+		if [ "$NOW" -ge "${RELAY_NEXT_START:-0}" ]; then
+			if [ -n "$RELAY_PID" ]; then
+				warn "relayd (re)start needed: $RELAY_DETAIL"
+				N_RELAY_RESTART=$((N_RELAY_RESTART + 1))
+			fi
+			relay_stop
+			if relay_start; then
+				log "relayd started (pid $RELAY_PID, -I $BR -I $WIFI_IF -L $RELAY_IP)"
+			fi
+			if [ -n "$RELAY_LAST_START" ] && [ $((NOW - RELAY_LAST_START)) -lt 120 ]; then
+				RELAY_BACKOFF=$((RELAY_BACKOFF * 2)); [ "$RELAY_BACKOFF" -gt 600 ] && RELAY_BACKOFF=600
+			else
+				RELAY_BACKOFF=5
+			fi
+			RELAY_LAST_START=$NOW
+			RELAY_NEXT_START=$((NOW + RELAY_BACKOFF))
+		fi
+		RELAY_STATE=starting
+		return
+	fi
+	[ "$NOW" -ge "${RELAY_DP_NEXT:-0}" ] || return
+	# check every 6 s when verified OK, every 3 s while settling or failing
+	if [ "$RELAY_VERIFIED" = 1 ] && [ "${RELAY_DP_FAILS:-0}" = 0 ]; then RELAY_DP_NEXT=$((NOW + 6)); else RELAY_DP_NEXT=$((NOW + 3)); fi
+	if dad "$WIFI_IF" "$GW" || dad "$WIFI_IF" "$GW"; then LAST_WIFI_GW_OK=$NOW; fi
+	if [ $((NOW - RELAY_STARTED)) -lt 20 ]; then # ARP caches settle after a switch
+		relay_dataplane && relay_ok
+		[ "$RELAY_VERIFIED" = 1 ] || RELAY_STATE=settling
+		return
+	fi
+	relay_dataplane
+	case $? in
+	0) relay_ok ;;
+	2) RELAY_STATE=unverified-no-cameras ;;
+	1)
+		RELAY_DP_FAILS=$((RELAY_DP_FAILS + 1))
+		RELAY_STATE="failing:$RELAY_DETAIL"
+		if [ "$RELAY_DP_FAILS" -ge 3 ] && [ "$NOW" -ge "${STALL_NEXT:-0}" ]; then
+			STALL_RESTARTS=$((STALL_RESTARTS + 1))
+			warn "relay forwarding stall ($RELAY_DETAIL for $RELAY_DP_FAILS checks) - restarting relayd (stall attempt $STALL_RESTARTS)"
+			if [ "$STALL_RESTARTS" -eq 4 ]; then
+				wifi_bounce "relay stall persists after 3 relayd restarts"
+				wifi_refresh
+			elif [ "$STALL_RESTARTS" -ge 6 ]; then
+				if dad "$WIFI_IF" "$GW" && [ -n "$CAMS_ALIVE" ]; then
+					request_reboot relay-stall "relay forwarding stalled through relayd restarts and a Wi-Fi reconnect while gateway and cameras answer ARP (local fault)"
+				fi
+			fi
+			N_RELAY_RESTART=$((N_RELAY_RESTART + 1))
+			relay_stop
+			relay_start
+			STALL_GAP=$((${STALL_GAP:-30} * 2)); [ "$STALL_GAP" -gt 900 ] && STALL_GAP=900
+			STALL_NEXT=$((NOW + STALL_GAP))
+		fi
+		;;
+	esac
+}
+relay_ok() {
+	now
+	RELAY_DP_FAILS=0; LAST_RELAY_OK=$NOW; RELAY_STATE=ok; RELAY_BACKOFF=5
+	STALL_RESTARTS=0; STALL_GAP=30; STALL_NEXT=0
+	if [ "$RELAY_VERIFIED" != 1 ]; then
+		RELAY_VERIFIED=1
+		log "relay forwarding verified $((NOW - RELAY_STARTED))s after relayd start (cameras: $CAMS_ALIVE)"
+	fi
+}
+
+# ------------------------------------------------------------ nft interlock
+interlock_apply() { # WIRED: drop any routed br-lan<->wifi forwarding. WIFI: none.
+	if [ "$1" = WIRED ]; then
+		nft -f - 2>/dev/null <<EOF
+table inet $NFT_TABLE
+delete table inet $NFT_TABLE
+table inet $NFT_TABLE {
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname { "$BR", "$WIFI_IF" } oifname { "$BR", "$WIFI_IF" } counter drop comment "camfailover: WIRED mode, no routed camera path"
+	}
+}
+EOF
+	else
+		nft delete table inet "$NFT_TABLE" 2>/dev/null
+	fi
+}
+interlock_verify() {
+	if [ "$MODE" = WIRED ]; then
+		nft list table inet "$NFT_TABLE" >/dev/null 2>&1 || { warn "nft interlock missing in WIRED mode - reapplying"; interlock_apply WIRED; }
+	elif [ "$MODE" = WIFI ]; then
+		nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && interlock_apply WIFI
+	fi
+}
+
+# ------------------------------------------------------------ reboot policy
+request_reboot() { # CODE MESSAGE  (bounded; only called on local-fault evidence)
+	local code=$1 msg=$2 ep t r cnt=0 last=0 same=0
+	if sim no_reboot; then rl rbtest 600 warn "reboot SUPPRESSED by test flag: [$code] $msg"; return 1; fi
+	[ "$ALLOW_REBOOT" = 1 ] || { rl rbcfg 3600 warn "reboot disabled by config: [$code] $msg"; return 1; }
+	now
+	[ "$NOW" -ge "$REBOOT_MIN_UPTIME" ] || { rl rbup 600 warn "reboot deferred (uptime ${NOW}s < ${REBOOT_MIN_UPTIME}s): [$code] $msg"; return 1; }
+	ep=$(date +%s)
+	if [ -f "$REBOOTLOG" ]; then
+		while read -r t r _; do
+			case "$t" in ''|*[!0-9]*) continue ;; esac
+			[ $((ep - t)) -lt 86400 ] && { cnt=$((cnt + 1)); [ "$r" = "$code" ] && same=1; }
+			[ "$t" -gt "$last" ] && last=$t
+		done < "$REBOOTLOG"
+	fi
+	[ "$cnt" -lt "$REBOOT_MAX_DAY" ] || { rl rbmax 3600 err "reboot limit reached ($cnt in 24h) - NOT rebooting: [$code] $msg"; return 1; }
+	[ "$same" = 0 ] || { rl rbsame 3600 err "already rebooted for [$code] within 24h and it did not help - NOT rebooting again"; return 1; }
+	[ $((ep - last)) -ge "$REBOOT_MIN_GAP" ] || { rl rbgap 3600 err "previous automatic reboot too recent - NOT rebooting: [$code] $msg"; return 1; }
+	mkdir -p "$PERSIST"
+	echo "$ep $code $msg" >> "$REBOOTLOG"
+	if [ "$(tail -n 1 "$REBOOTLOG" 2>/dev/null | cut -d' ' -f1-2)" != "$ep $code" ]; then
+		rl rbwrite 3600 err "cannot record reboot in $REBOOTLOG (flash read-only/full?) - NOT rebooting: [$code] $msg"
+		return 1
+	fi
+	tail -n 20 "$REBOOTLOG" > "$REBOOTLOG.t" && mv -f "$REBOOTLOG.t" "$REBOOTLOG"
+	cp "$HIST" "$PERSIST/last-reboot-history" 2>/dev/null
+	sync
+	err "REBOOTING: [$code] $msg"
+	reboot
+	exit 0
+}
+
+# At startup: did the previous instance (same boot; RAM state) stop updating
+# its state without a clean stop? A clean stop writes mode=STOPPED and a crash
+# respawns within ~30 s, so >= 200 s of silence means it hung and the procd
+# watchdog (300 s) killed it. Each stale state is counted once (a crash loop
+# that never writes state is one event). 3 hangs within 1 h point at a
+# kernel/driver deadlock -> request_reboot (bounded: >= 30 min uptime, >= 6 h
+# apart, <= 2/day, never twice for the same reason within 24 h).
+hang_check() {
+	local k v pm="" pu="" t u n=0 keep=""
+	[ -r "$STATE" ] || return 0
+	while IFS='=' read -r k v; do
+		case "$k" in mode) pm=$v ;; updated_up) pu=$v ;; esac
+	done < "$STATE"
+	case "$pu" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$pm" != STOPPED ] || return 0
+	[ $((NOW - pu)) -ge 200 ] || return 0
+	[ -f "$RUN/hangs" ] && grep -q " $pu\$" "$RUN/hangs" && return 0
+	echo "$NOW $pu" >> "$RUN/hangs"
+	while read -r t u; do
+		case "$t$u" in ''|*[!0-9]*) continue ;; esac
+		[ $((NOW - t)) -lt 3600 ] && { keep="$keep$t $u
+"; n=$((n + 1)); }
+	done < "$RUN/hangs"
+	printf '%s' "$keep" > "$RUN/hangs"
+	N_HANGS=$n
+	err "previous controller instance stopped responding $((NOW - pu))s before this start (procd watchdog restart; $n in the last hour)"
+	[ "$n" -ge 3 ] && request_reboot controller-hang "controller hung $n times within 1 h - likely a kernel/driver deadlock"
+	return 0
+}
+
+# ------------------------------------------------------------- USB NIC (E)
+usb_reauth() {
+	local p="/sys/bus/usb/devices/$CAM_USB"
+	usb_present || { err "refusing USB re-authorize: $CAM_USB is not $CAM_USB_ID"; return 1; }
+	warn "USB re-authorize of $CAM_USB ($CAM_USB_ID only; no bus/hub reset): $1"
+	echo 0 > "$p/authorized"; sleep 2; echo 1 > "$p/authorized"
+	N_USB_RESET=$((N_USB_RESET + 1))
+}
+usb_recover() {
+	now
+	USB_STEP=$((${USB_STEP:-0} + 1))
+	if [ "$USB_STEP" -eq 1 ] && [ -n "$CAM_IF" ] && ifexists "$CAM_IF"; then
+		warn "camera NIC recovery step 1 (ip link down/up $CAM_IF): $1"
+		ip link set "$CAM_IF" down; sleep 2; ip link set "$CAM_IF" up
+		USB_NEXT=$((NOW + 60))
+	elif [ "$USB_STEP" -eq 2 ]; then
+		usb_port_reset "$1"
+		USB_NEXT=$((NOW + 90))
+	elif [ "$USB_STEP" -eq 3 ]; then
+		usb_reauth "$1"
+		USB_NEXT=$((NOW + 180))
+	else
+		request_reboot usb-nic "camera USB NIC not recovered after link reset and USB re-authorize: $1"
+		USB_NEXT=$((NOW + 900))
+	fi
+}
+usb_errors_recent() { now; [ $((NOW - ${KL_USB_LAST:--99999})) -lt 600 ]; }
+
+nic_manage() {
+	local prev=$CAM_IF gone silent tx
+	if [ -z "$CAM_IF" ] || ! nic_matches "$CAM_IF"; then find_cam_nic; fi
+	now
+	if [ -z "$CAM_IF" ]; then
+		NIC_STATE=missing
+		if [ -z "$NIC_GONE_SINCE" ]; then NIC_GONE_SINCE=$NOW; err "camera USB NIC ($CAM_MAC) not present"; fi
+		gone=$((NOW - NIC_GONE_SINCE))
+		if [ -n "$USB_SS_PORT" ] && [ $((NOW - ${USB_SS_AT:-0})) -ge 30 ] && [ $((NOW - ${USB_SS_AT:-0})) -le 600 ]; then
+			err "camera adapter did not come back after forcing USB 2.0 - re-enabling SuperSpeed on ${USB_SS_PORT##*/}"
+			echo 0 > "$USB_SS_PORT/disable"; USB_SS_PORT=""; USB_HS_FAILED=1
+		fi
+		if [ "$gone" -ge 60 ] && [ "$NOW" -ge "${USB_NEXT:-0}" ]; then
+			if usb_present && [ "${USB_STEP:-0}" -lt 3 ]; then
+				[ "${USB_STEP:-0}" -lt 1 ] && USB_STEP=1
+				usb_recover "netdev missing ${gone}s although USB device is enumerated"
+			elif [ "$gone" -ge 300 ]; then
+				request_reboot usb-nic "camera USB NIC missing ${gone}s (USB device $(usb_present && echo present || echo absent))"
+				USB_NEXT=$((NOW + 900))
+			fi
+		fi
+		return
+	fi
+	if [ -n "$NIC_GONE_SINCE" ]; then log "camera USB NIC present again as $CAM_IF after $((NOW - NIC_GONE_SINCE))s"; NIC_GONE_SINCE=""; fi
+	[ -n "$prev" ] && [ "$prev" != "$CAM_IF" ] && warn "camera NIC name changed $prev -> $CAM_IF"
+	if ! has_carrier "$CAM_IF"; then
+		NIC_STATE=no-link
+		if [ -z "$NIC_NOLINK_SINCE" ]; then NIC_NOLINK_SINCE=$NOW; warn "camera NIC $CAM_IF: no link (PoE switch powered off or cable?)"; fi
+		if [ $((NOW - NIC_NOLINK_SINCE)) -ge 120 ] && usb_errors_recent && [ "$NOW" -ge "${USB_NEXT:-0}" ]; then
+			usb_recover "no link for $((NOW - NIC_NOLINK_SINCE))s with recent r8152/USB errors"
+		fi
+		return
+	fi
+	if [ -n "$NIC_NOLINK_SINCE" ]; then log "camera NIC $CAM_IF link up after $((NOW - NIC_NOLINK_SINCE))s"; NIC_NOLINK_SINCE=""; fi
+	usb_force_hs
+	if [ "$CAMS_COUNT" -gt 0 ]; then
+		NIC_STATE=ok; NIC_SILENT_SINCE=""
+		if [ "${USB_STEP:-0}" -gt 0 ] && [ $((NOW - ${USB_NEXT:-0})) -gt 600 ]; then USB_STEP=0; fi
+		return
+	fi
+	NIC_STATE=link-but-no-camera-replies
+	if [ -z "$NIC_SILENT_SINCE" ]; then NIC_SILENT_SINCE=$NOW; NIC_TX0=$(tx_packets); NIC_RX0=$(rx_packets); warn "no camera answers ARP on $CAM_IF (link up)"; fi
+	silent=$((NOW - NIC_SILENT_SINCE))
+	# Receive stall: the cameras stream continuously and are ARP-probed every
+	# 10 s, so an rx counter that does not move at all while the link is up means
+	# the adapter stopped receiving. Seen: "r8152 eth1: Rx status -75",
+	# then 5 min of silence (tx counter kept rising) until the kernel's tx
+	# watchdog reset the adapter. Go straight to a USB re-authorize (what fixed
+	# it); harmless if the cameras really are off.
+	if [ "$silent" -ge 15 ] && [ "$(rx_packets)" = "$NIC_RX0" ] && [ "$NOW" -ge "${USB_NEXT:-0}" ]; then
+		[ "${USB_STEP:-0}" -lt 1 ] && USB_STEP=1
+		usb_recover "cameras silent ${silent}s and $CAM_IF received nothing at all (rx counter frozen) - adapter receive stall"
+		NIC_SILENT_SINCE=""
+		return
+	fi
+	[ "$silent" -ge 90 ] || return
+	tx=$(tx_packets)
+	if [ "$tx" = "$NIC_TX0" ] || usb_errors_recent; then
+		[ "$NOW" -ge "${USB_NEXT:-0}" ] && usb_recover "cameras silent ${silent}s with adapter-fault evidence (tx counter stalled or r8152/USB errors)"
+	else
+		rl nocams 1800 warn "cameras silent ${silent}s but $CAM_IF transmits normally - cameras/PoE switch problem, not the adapter; no reset"
+	fi
+}
+
+# ------------------------------------------------- kernel log + resources
+klog_scan() { # count new serious kernel messages since the last scan
+	local out
+	out=$(dmesg 2>/dev/null | awk -v last="${KLOG_TS:-0}" '
+		{
+			if (!match($0, /^\[ *[0-9]+\.[0-9]+\]/)) next
+			t = substr($0, RSTART + 1, RLENGTH - 2) + 0
+			if (t <= last) next
+			newest = t; l = tolower($0)
+			if (l ~ /r8152|netdev watchdog|usb 2-1/ && l ~ /(timeout|timed out|stop submitting|tx status|rx status|error|fail|disconnect|reset|-71|-75|-108|-110)/) usb++
+			if (l ~ /brcmf/ && l ~ /(firmware has halted|bus is down|firmware trap)/) wifi++
+			if (l ~ /(ext4-fs error|i\/o error|mmc0: (timeout|error|card stuck))/) fs++
+			if (l ~ /(out of memory|oom-kill|invoked oom-killer)/) oom++
+			if (l ~ /(soft lockup|hard lockup|blocked for more than|rcu.*stall)/) lck++
+			if (l ~ /under-?voltage/) uv++
+		}
+		END { printf "%.6f %d %d %d %d %d %d\n", (newest > 0 ? newest : last), usb, wifi, fs, oom, lck, uv }')
+	set -- $out
+	now
+	if [ -z "$KLOG_INIT" ]; then KLOG_INIT=1; KLOG_TS=$1; return; fi # baseline at start
+	KLOG_TS=$1
+	[ "${2:-0}" -gt 0 ] && { KL_USB=$((KL_USB + $2)); KL_USB_LAST=$NOW; rl klusb 600 warn "kernel: $2 new r8152/USB error message(s)"; }
+	[ "${3:-0}" -gt 0 ] && { KL_WIFI=$((KL_WIFI + $3)); KL_WIFI_LAST=$NOW; rl klwifi 600 err "kernel: brcmfmac firmware/bus failure message(s)"; }
+	[ "${4:-0}" -gt 0 ] && { KL_FS=$((KL_FS + $4)); KL_FS_LAST=$NOW; rl klfs 600 err "kernel: storage I/O / filesystem error message(s)"; }
+	[ "${5:-0}" -gt 0 ] && { KL_OOM=$((KL_OOM + $5)); KL_OOM_LAST=$NOW; rl kloom 600 err "kernel: OOM killer invoked"; }
+	[ "${6:-0}" -gt 0 ] && { KL_LCK=$((KL_LCK + $6)); KL_LCK_LAST=$NOW; rl kllck 600 err "kernel: lockup/stall message(s)"; }
+	[ "${7:-0}" -gt 0 ] && { KL_UV=$((KL_UV + $7)); KL_UV_LAST=$NOW; rl kluv 600 err "kernel: undervoltage reported"; }
+	KLOG_SUMMARY="usb:${KL_USB:-0} wifi:${KL_WIFI:-0} fs:${KL_FS:-0} oom:${KL_OOM:-0} lockup:${KL_LCK:-0} undervolt:${KL_UV:-0}"
+}
+recent() { now; [ $((NOW - ${1:--99999})) -lt "$2" ]; }
+
+res_check() {
+	local crit="" wrn="" k v _d mp _f opts uv h
+	set -- $(df -k /overlay 2>/dev/null | awk 'NR==2 {print $2, $4}')
+	OV_TOTAL=${1:-0}; OV_FREE=${2:-0}
+	set -- $(df -k /tmp 2>/dev/null | awk 'NR==2 {print $2, $4}')
+	TMP_TOTAL=${1:-1}; TMP_FREE=${2:-0}
+	OV_RW=missing
+	while read -r _d mp _f opts _; do
+		[ "$mp" = /overlay ] && { case "$opts" in rw*) OV_RW=rw ;; *) OV_RW=ro ;; esac; break; }
+	done < /proc/mounts
+	MEM_AVAIL=0
+	while read -r k v _; do [ "$k" = MemAvailable: ] && { MEM_AVAIL=$v; break; }; done < /proc/meminfo
+	sysread /sys/class/thermal/thermal_zone0/temp TEMP 0
+	now
+	if [ "$NOW" -ge "${INODE_NEXT:-0}" ]; then
+		INODE_NEXT=$((NOW + 1800))
+		IN_USED=$(find /overlay/upper -xdev 2>/dev/null | wc -l)
+	fi
+	UV_NOW=0
+	for h in /sys/class/hwmon/hwmon*; do
+		[ -r "$h/name" ] || continue
+		read -r k < "$h/name"
+		[ "$k" = rpi_volt ] && sysread "$h/in0_lcrit_alarm" UV_NOW 0
+	done
+	if [ "$NOW" -ge "${WD_NEXT:-0}" ]; then
+		WD_NEXT=$((NOW + 300))
+		WD_STATE=$(ubus call system watchdog 2>/dev/null | jsonfilter -e '@.status' 2>/dev/null)
+		SWD_TMO=$(ubus call service list '{"name":"camfailover"}' 2>/dev/null | jsonfilter -e '@.camfailover.instances.instance1.watchdog.timeout' 2>/dev/null)
+	fi
+	[ "$OV_RW" = rw ] || crit="$crit overlay-$OV_RW"
+	if [ "$OV_FREE" -lt 4096 ]; then crit="$crit overlay-free-${OV_FREE}k"
+	elif [ "$OV_FREE" -lt 16384 ]; then wrn="$wrn overlay-free-${OV_FREE}k"; fi
+	if [ -n "$IN_USED" ] && [ "$IN_TOTAL" -gt 0 ]; then
+		v=$((IN_USED * 100 / IN_TOTAL))
+		if [ "$v" -ge 95 ]; then crit="$crit inodes-${v}pct"; elif [ "$v" -ge 80 ]; then wrn="$wrn inodes-${v}pct"; fi
+	fi
+	v=$((TMP_FREE * 100 / TMP_TOTAL))
+	if [ "$v" -lt 3 ]; then crit="$crit tmpfs-free-${v}pct"; elif [ "$v" -lt 15 ]; then wrn="$wrn tmpfs-free-${v}pct"; fi
+	if [ "$MEM_AVAIL" -lt 65536 ]; then MEM_LOW=$((MEM_LOW + 1)); else MEM_LOW=0; fi
+	if [ "$MEM_LOW" -ge 3 ]; then crit="$crit mem-avail-${MEM_AVAIL}k"
+	elif [ "$MEM_AVAIL" -lt 262144 ]; then wrn="$wrn mem-avail-${MEM_AVAIL}k"; fi
+	if [ "$TEMP" -ge 85000 ]; then HOT=$((HOT + 1)); else HOT=0; fi
+	if [ "$HOT" -ge 3 ]; then crit="$crit temp-${TEMP}"; elif [ "$TEMP" -ge 80000 ]; then wrn="$wrn temp-${TEMP}"; fi
+	recent "$KL_FS_LAST" 3600 && crit="$crit storage-io-errors"
+	recent "$KL_OOM_LAST" 3600 && wrn="$wrn oom-killer"
+	recent "$KL_LCK_LAST" 3600 && wrn="$wrn kernel-lockup"
+	{ recent "$KL_UV_LAST" 3600 || [ "$UV_NOW" = 1 ]; } && wrn="$wrn undervoltage"
+	if [ "$NOW" -ge 180 ]; then # services start after the controller at boot
+		pidof tailscaled >/dev/null || wrn="$wrn tailscaled-down"
+		pidof dropbear >/dev/null || wrn="$wrn dropbear-down"
+	fi
+	[ -z "$WD_STATE" ] || [ "$WD_STATE" = running ] || wrn="$wrn watchdog-$WD_STATE"
+	[ -n "$SWD_TMO" ] || wrn="$wrn service-watchdog-off"
+	local old=$RES_STATE
+	if [ -n "$crit" ]; then RES_STATE=crit; elif [ -n "$wrn" ]; then RES_STATE=warn; else RES_STATE=ok; fi
+	RES_DETAIL=$(echo $crit $wrn)
+	[ -z "$RES_DETAIL" ] && RES_DETAIL=none
+	if [ "$RES_STATE" != "$old" ]; then
+		case "$RES_STATE" in
+			ok) [ -n "$old" ] && log "resources OK again" ;;
+			warn) warn "resource warning: $RES_DETAIL" ;;
+			crit) err "resource CRITICAL: $RES_DETAIL" ;;
+		esac
+	fi
+}
+
+# --------------------------------------------------------------- reconcile
+reconcile() {
+	local p
+	ifexists "$BR" || { rl nobr 60 err "bridge $BR does not exist"; return; }
+	if [ -n "$CAM_IF" ] && ifexists "$CAM_IF" && ! in_bridge "$CAM_IF"; then
+		warn "camera NIC $CAM_IF not in $BR - re-adding"
+		ip link set "$CAM_IF" master "$BR"; ip link set "$CAM_IF" up
+	fi
+	if [ -n "$CAM_IF" ] && ifexists "$CAM_IF" && ! admin_up "$CAM_IF"; then
+		rl camup 300 warn "camera NIC $CAM_IF administratively down - bringing it up"
+		ip link set "$CAM_IF" up
+	fi
+	# The Pi's brcmfmac Wi-Fi firmware offloads ARP and drops ARP requests for
+	# addresses other than the Pi's own - which breaks relayd's proxy ARP (NVR saw
+	# repeated 1-7 s drops). Promiscuous mode makes the driver disable ARP offload.
+	# Kept on in every mode so it is already in place when a fallback starts.
+	wifi_harden
+	case "$MODE" in
+	WIRED)
+		p=$(pidof relayd)
+		if [ -n "$p" ]; then
+			if [ -n "$RELAY_PID" ] && [ "$p" = "$RELAY_PID" ] && ! relay_alive; then :; else
+				warn "relayd running in WIRED mode (pid $p) - stopping it"
+			fi
+			relay_stop
+		fi
+		if ifexists "$WIRED_IF" && ! in_bridge "$WIRED_IF"; then
+			warn "$WIRED_IF not in $BR in WIRED mode - re-adding"
+			ip link set "$WIRED_IF" master "$BR"
+		fi
+		;;
+	WIFI)
+		if ifexists "$WIRED_IF" && in_bridge "$WIRED_IF"; then
+			warn "$WIRED_IF was re-attached to $BR (network event) - detaching again"
+			ip link set "$WIRED_IF" nomaster
+		fi
+		if ifexists "$WIRED_IF" && ! admin_up "$WIRED_IF"; then
+			rl e0up 300 warn "$WIRED_IF administratively down - bringing it up for powerline probing"
+			ip link set "$WIRED_IF" up
+		fi
+		;;
+	esac
+}
+
+# ------------------------------------------------------------- transitions
+recover_needed() { local r=$RECOVER i=0; while [ $i -lt "${FLAP:-0}" ]; do r=$((r * 2)); i=$((i + 1)); done; echo "$r"; }
+
+set_transition() { MODE=TRANSITION; compute_health; write_state; }
+
+go_wifi() {
+	local reason=$1 t0
+	now; t0=$NOW
+	set_transition
+	if [ "$OVR_MODE" != wifi ] && wired_check 1; then
+		log "failover aborted: powerline answered the confirmation probe"
+		WFAIL=0; WFAIL_SINCE=""; MODE=WIRED
+		return
+	fi
+	if [ -n "$LAST_FAILBACK" ] && [ $((NOW - LAST_FAILBACK)) -lt 600 ]; then
+		FLAP=$((${FLAP:-0} + 1)); [ "$FLAP" -gt 5 ] && FLAP=5
+		warn "powerline failed again $((NOW - LAST_FAILBACK))s after failback - next failback needs $(recover_needed)s of stable powerline"
+	fi
+	ifexists "$WIRED_IF" && ip link set "$WIRED_IF" nomaster
+	ifexists "$WIRED_IF" && ip link set "$WIRED_IF" up
+	interlock_apply WIFI
+	wifi_refresh
+	local wst="Wi-Fi ready ip $WIFI_IP"
+	if wifi_ready; then
+		dad "$WIFI_IF" "$GW" && wst="$wst, gateway answers" || wst="$wst, gateway NOT answering"
+		relay_start && wst="$wst, relayd pid $RELAY_PID"
+		RELAY_LAST_START=$NOW; RELAY_NEXT_START=$((NOW + 5)); RELAY_BACKOFF=5
+	else
+		wst="Wi-Fi NOT ready (oper=$WIFI_OPER) - relayd starts when it is"
+	fi
+	MODE=WIFI; now; MODE_SINCE=$NOW
+	LAST_RELAY_OK=""; LAST_WIFI_GW_OK=""; WOK_SINCE=""; RELAY_DP_NEXT=0; STALL_RESTARTS=0; STALL_GAP=30; STALL_NEXT=0
+	N_FAILOVER=$((N_FAILOVER + 1))
+	LAST_TRANSITION="$(ts) WIRED->WIFI: $reason"
+	log "FAILOVER to WIFI after detection; switch took $((NOW - t0))s. Reason: $reason. $wst"
+}
+
+# After leaving WIFI mode, hosts still map camera IPs to the Pi's Wi-Fi MAC (and
+# cameras map LAN hosts to br-lan's MAC) from relayd's proxy ARP; macOS/iOS keep
+# such entries for many minutes and the WIRED interlock drops that traffic.
+# Pinging each real owner from an address it has not cached makes it broadcast
+# an ARP request with its real MAC, which corrects every cache that hears it.
+# (Verified: a laptop's stale entry was fixed instantly.)
+relay_peers() { # LAN-side hosts relayd was proxying for (read before/after relayd stops)
+	ip route show table all 2>/dev/null | awk -v w="$WIFI_IF" '$2 == "dev" && $3 == w && $4 == "table" && $5 ~ /^1680/ {print $1}' | sort -u | head -n 20 | tr '\n' ' '
+}
+announce_phase() { # ping all targets once from ANNOUNCE_IP over br-lan, then remove it again
+	local h
+	ip addr add "$ANNOUNCE_IP/32" dev "$BR" 2>/dev/null
+	for h in $1; do ip route add "$h/32" dev "$BR" src "$ANNOUNCE_IP" 2>/dev/null; done
+	for h in $1; do ping -c 1 -W 1 "$h" >/dev/null 2>&1 & done
+	wait; wait
+	ip addr del "$ANNOUNCE_IP/32" dev "$BR" 2>/dev/null
+	for h in $1; do ip route del "$h/32" dev "$BR" 2>/dev/null; done
+}
+announce_cleanup() {
+	local r
+	[ -n "$ANNOUNCE_IP" ] || return 0
+	ip addr del "$ANNOUNCE_IP/32" dev "$BR" 2>/dev/null
+	for r in $(ip route 2>/dev/null | awk -v a="$ANNOUNCE_IP" '$0 ~ " src "a"( |$)" && $1 ~ /^[0-9.]+$/ {print $1}'); do
+		ip route del "$r" dev "$BR" 2>/dev/null
+	done
+	[ -w "/proc/sys/net/ipv4/conf/$BR/arp_announce" ] && echo 0 > "/proc/sys/net/ipv4/conf/$BR/arp_announce"
+}
+# Two phases: targets with no cached entry for ANNOUNCE_IP broadcast in phase 1;
+# targets that had one reply directly, then fail their unicast re-probes because
+# the address is gone (~8 s + jitter), so they broadcast in phase 2 (15 s later).
+# Best effort: a host whose entry is still REACHABLE replies from cache.
+reannounce() { # PEERS...   (WIRED mode only; ~17 s; restores everything it touches)
+	local h old targets=""
+	[ -n "$ANNOUNCE_IP" ] || return 0
+	for h in $CAMERAS $GW $*; do
+		case " $targets " in *" $h "*) continue ;; esac
+		case "$h" in "$ANNOUNCE_IP"|"$WIFI_IP"|'') ;; *) targets="$targets $h" ;; esac
+	done
+	sysread "/proc/sys/net/ipv4/conf/$BR/arp_announce" old 0
+	echo 2 > "/proc/sys/net/ipv4/conf/$BR/arp_announce" # our own ARP must not reveal ANNOUNCE_IP
+	announce_phase "$targets"
+	sleep 15
+	announce_phase "$targets"
+	echo "$old" > "/proc/sys/net/ipv4/conf/$BR/arp_announce"
+	hist "re-announced real MACs via $ANNOUNCE_IP to:$targets"
+}
+
+go_wired() {
+	local reason=$1 t0 ok=0 i
+	now; t0=$NOW
+	set_transition
+	local peers; peers=$(relay_peers)
+	relay_stop
+	interlock_apply WIRED
+	ifexists "$WIRED_IF" && ip link set "$WIRED_IF" master "$BR"
+	for i in 1 2 3; do
+		if wired_check; then ok=1; break; fi
+		sleep 1
+	done
+	cams_check
+	now
+	if [ "$ok" = 1 ] || [ "$OVR_MODE" = wired ]; then
+		MODE=WIRED; MODE_SINCE=$NOW; LAST_FAILBACK=$NOW; WIRED_STABLE_FROM=$NOW
+		WFAIL=0; WFAIL_SINCE=""; LAST_WIRED_OK=$NOW
+		N_FAILBACK=$((N_FAILBACK + 1))
+		reannounce $peers
+		LAST_TRANSITION="$(ts) WIFI->WIRED: $reason"
+		log "FAILBACK to WIRED in $((NOW - t0))s. Reason: $reason. Powerline $WIRED_DETAIL, cameras $CAMS_NOW/$CAMS_TOTAL on br-lan"
+	else
+		warn "failback verification failed ($WIRED_DETAIL) - returning to WIFI"
+		FLAP=$((${FLAP:-0} + 1)); [ "$FLAP" -gt 5 ] && FLAP=5
+		MODE=WIRED
+		OVR_SAVE=$OVR_MODE; OVR_MODE=wifi
+		go_wifi "failback verification failed"
+		OVR_MODE=$OVR_SAVE
+	fi
+}
+
+# ------------------------------------------------------------------ checks
+wired_check() { # [1] = single probe (confirmation), default probe + one retry
+	local pif=$WIRED_IF
+	if sim wired_fail; then WIRED_DETAIL=simulated-failure; return 1; fi
+	ifexists "$WIRED_IF" || { WIRED_DETAIL=no-device; return 1; }
+	has_carrier "$WIRED_IF" || { WIRED_DETAIL=no-link; return 1; }
+	in_bridge "$WIRED_IF" && pif=$BR
+	if dad "$pif" "$GW"; then WIRED_DETAIL=ok; return 0; fi
+	if [ "$1" != 1 ] && dad "$pif" "$GW"; then WIRED_DETAIL=ok; return 0; fi
+	WIRED_DETAIL=gateway-no-reply
+	return 1
+}
+wired_tick() {
+	now
+	if wired_check; then
+		if [ "$WFAIL" -gt 0 ] && [ "$MODE" = WIRED ]; then hist "powerline check OK again after $WFAIL failure(s)"; fi
+		WFAIL=0; WFAIL_SINCE=""; LAST_WIRED_OK=$NOW
+		if [ -z "$WOK_SINCE" ]; then
+			WOK_SINCE=$NOW
+			[ "$MODE" = WIFI ] && log "powerline answering again via isolated $WIRED_IF - failback after $(recover_needed)s of continuous success"
+		fi
+	else
+		WFAIL=$((WFAIL + 1))
+		[ -z "$WFAIL_SINCE" ] && WFAIL_SINCE=$NOW
+		if [ -n "$WOK_SINCE" ] && [ "$MODE" = WIFI ]; then hist "powerline check failed during recovery hold ($WIRED_DETAIL) - hold restarted"; fi
+		WOK_SINCE=""
+		[ "$MODE" = WIRED ] && [ "$WFAIL" -eq 1 ] && rl wfail 120 warn "powerline check failed ($WIRED_DETAIL)"
+	fi
+}
+cams_check() {
+	local c up=0 st="" alive=""
+	for c in $CAMERAS; do
+		if [ -n "$CAM_IF" ] && dad "$BR" "$c"; then
+			up=$((up + 1)); alive="$alive $c"; st="$st ${c##*.}:up"
+		else
+			st="$st ${c##*.}:down"
+		fi
+	done
+	CAMS_PREV=${CAMS_NOW:-0}; CAMS_NOW=$up
+	if [ "$CAMS_NOW" -gt "$CAMS_PREV" ]; then CAMS_COUNT=$CAMS_NOW; else CAMS_COUNT=$CAMS_PREV; fi
+	CAMS_ALIVE=${alive# }; CAM_STATUS=$(echo $st)
+}
+
+read_override() {
+	local m e
+	OVR_MODE=""
+	[ -f "$RUN/override" ] || return
+	read -r m e < "$RUN/override"
+	now
+	if [ -n "$e" ] && [ "$NOW" -lt "$e" ]; then
+		case "$m" in wired|wifi) OVR_MODE=$m ;; esac
+	else
+		rm -f "$RUN/override"; log "manual override expired - back to automatic"
+	fi
+}
+
+decide() {
+	now
+	case "$MODE" in
+	WIRED)
+		[ "$OVR_MODE" = wired ] && return
+		[ "$OVR_MODE" = wifi ] && { go_wifi "manual override (force wifi)"; return; }
+		if [ "$WFAIL" -ge "$FAILN" ]; then
+			if [ "$NOW" -lt "$BOOT_GRACE_END" ] && [ $((NOW - WFAIL_SINCE)) -lt 45 ]; then return; fi
+			if ! wifi_ready; then # detaching eth0 would only make things worse
+				rl nowifi 300 warn "powerline failing ($WIRED_DETAIL) but Wi-Fi is not ready - staying on wired"
+				return
+			fi
+			go_wifi "powerline check failed $WFAIL times in a row ($WIRED_DETAIL)"
+		fi
+		if [ -n "$WIRED_STABLE_FROM" ] && [ $((NOW - WIRED_STABLE_FROM)) -ge 3600 ] && [ "${FLAP:-0}" -gt 0 ]; then
+			FLAP=$((FLAP - 1)); WIRED_STABLE_FROM=$NOW
+		fi
+		;;
+	WIFI)
+		[ "$OVR_MODE" = wifi ] && return
+		[ "$OVR_MODE" = wired ] && { go_wired "manual override (force wired)"; return; }
+		if [ -n "$WOK_SINCE" ] && [ $((NOW - WOK_SINCE)) -ge "$(recover_needed)" ]; then
+			go_wired "powerline healthy for $((NOW - WOK_SINCE))s via isolated $WIRED_IF"
+		fi
+		;;
+	esac
+}
+
+compute_health() {
+	local e0=0 rp=0
+	now
+	in_bridge "$WIRED_IF" && e0=1
+	[ -n "$(pidof relayd)" ] && rp=1
+	if [ "$e0" = 1 ] && [ "$rp" = 1 ]; then PATHS=2; elif [ "$e0" = 1 ] || [ "$rp" = 1 ]; then PATHS=1; else PATHS=0; fi
+	E0B=$e0
+	HEALTHY=0
+	if sim unhealthy; then REASON=simulated-unhealthy
+	elif [ "$MODE" = TRANSITION ]; then REASON=transition-in-progress
+	elif [ "$PATHS" = 2 ]; then REASON=unsafe-both-paths-active
+	elif [ "$MODE" = WIRED ] && [ "$e0" = 0 ]; then REASON=inconsistent-wired-mode-eth0-detached
+	elif [ "$MODE" = WIFI ] && [ "$e0" = 1 ]; then REASON=inconsistent-wifi-mode-eth0-bridged
+	elif [ "$NIC_STATE" = missing ]; then REASON=usb-nic-missing
+	elif [ "$NIC_STATE" = no-link ]; then REASON=camera-nic-no-link
+	elif [ "$MODE" = WIRED ] && [ $((NOW - ${LAST_WIRED_OK:--100000})) -gt 20 ]; then REASON=powerline-check-failing
+	elif [ "$MODE" = WIFI ] && ! wifi_ready; then REASON=wifi-down-no-forwarding-path
+	elif [ "$MODE" = WIFI ] && [ "$rp" = 0 ]; then REASON=relayd-not-running
+	elif [ "$MODE" = WIFI ] && [ $((NOW - ${LAST_WIFI_GW_OK:--100000})) -gt 30 ]; then REASON=wifi-gateway-not-answering
+	elif [ "$MODE" = WIFI ] && [ $((NOW - ${LAST_RELAY_OK:--100000})) -gt 45 ]; then REASON=relay-forwarding-not-verified
+	elif [ "$CAMS_COUNT" -lt "$HEALTH_MIN" ]; then REASON="cameras-${CAMS_COUNT}-of-${CAMS_TOTAL}-answering"
+	elif [ "$RES_STATE" = crit ]; then REASON=resource-critical
+	else HEALTHY=1; REASON=ok; LAST_PATH_OK=$NOW; fi
+}
+
+write_state() {
+	now
+	{
+		echo "version=$VERSION"
+		echo "pid=$$"
+		echo "updated_up=$NOW"
+		echo "mode=$MODE"
+		echo "mode_since_up=$MODE_SINCE"
+		echo "healthy=$HEALTHY"
+		echo "reason=$REASON"
+		echo "override=${OVR_MODE:-auto}"
+		echo "paths=$PATHS"
+		echo "eth0_bridged=$E0B"
+		echo "relayd_pid=$RELAY_PID"
+		echo "relay=${RELAY_STATE:-stopped}"
+		echo "wired=$WIRED_DETAIL"
+		echo "wired_fail_streak=$WFAIL"
+		echo "wired_ok_since_up=$WOK_SINCE"
+		echo "recover_needed_s=$(recover_needed)"
+		echo "wifi=$WIFI_STATE"
+		echo "wifi_ip=$WIFI_IP"
+		echo "wifi_tcp=${WIFI_TCP:-unknown}"
+		echo "cam_nic=$CAM_IF"
+		echo "cam_nic_state=$NIC_STATE"
+		echo "cameras_up=$CAMS_COUNT"
+		echo "cameras_total=$CAMS_TOTAL"
+		echo "camera_detail=$CAM_STATUS"
+		echo "last_path_ok_up=$LAST_PATH_OK"
+		echo "last_relay_ok_up=$LAST_RELAY_OK"
+		echo "last_wifi_gw_ok_up=$LAST_WIFI_GW_OK"
+		echo "last_transition=$LAST_TRANSITION"
+		echo "res=$RES_STATE"
+		echo "res_detail=$RES_DETAIL"
+		echo "overlay_free_kb=$OV_FREE"
+		echo "overlay_total_kb=$OV_TOTAL"
+		echo "overlay_files=$IN_USED/$IN_TOTAL"
+		echo "tmp_free_kb=$TMP_FREE"
+		echo "mem_avail_kb=$MEM_AVAIL"
+		echo "temp_mc=$TEMP"
+		echo "watchdog=$WD_STATE"
+		echo "service_watchdog=${SWD_TMO:+${SWD_TMO}s}"
+		echo "klog=$KLOG_SUMMARY"
+		echo "counters=failovers:${N_FAILOVER:-0} failbacks:${N_FAILBACK:-0} relayd_starts:${N_RELAY_START:-0} relayd_restarts:${N_RELAY_RESTART:-0} wifi_reconnects:${N_WIFI_BOUNCE:-0} wifi_driver_reloads:${N_WIFI_RELOAD:-0} usb_resets:${N_USB_RESET:-0} controller_hangs:${N_HANGS:-0}"
+	} > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+}
+
+# ------------------------------------------------------------ daemon
+on_term() {
+	[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+	log "controller stopping - restoring the plain netifd wired bridge"
+	announce_cleanup
+	local was=$MODE peers=""
+	[ "$was" = WIFI ] && peers=$(relay_peers)
+	relay_stop
+	interlock_apply WIFI
+	ifexists "$WIRED_IF" && ! in_bridge "$WIRED_IF" && ip link set "$WIRED_IF" master "$BR"
+	[ "$was" = WIFI ] && reannounce $peers
+	MODE=STOPPED; HEALTHY=0; REASON=controller-stopped
+	write_state
+	rm -f "$PIDF"
+	exit 0
+}
+
+startup_reconcile() {
+	# Inspect the REAL state (never trust saved state) and settle on exactly one path.
+	local pids n=0 p cmd lip
+	pids=$(pidof relayd)
+	for p in $pids; do n=$((n + 1)); done
+	if ifexists "$WIRED_IF" && in_bridge "$WIRED_IF"; then
+		if [ "$n" -gt 0 ]; then warn "startup: relayd running while $WIRED_IF is bridged (unsafe) - stopping relayd"; relay_stop; fi
+		MODE=WIRED
+	else
+		if [ "$n" = 1 ]; then
+			cmd=$({ tr '\0' ' ' < "/proc/$pids/cmdline"; } 2>/dev/null)
+			lip=$(echo "$cmd" | sed -n 's/.*-L \([0-9.]*\).*/\1/p')
+			case "$cmd" in
+				*"-I $BR "*"-I $WIFI_IF "*)
+					RELAY_PID=$pids; RELAY_IP=$lip; RELAY_STARTED=0
+					ifidx "$BR" RELAY_BR_IDX; ifidx "$WIFI_IF" RELAY_WIFI_IDX
+					MODE=WIFI; LAST_RELAY_OK=""; LAST_WIFI_GW_OK=""
+					log "startup: adopted existing WIFI mode (relayd pid $pids, -L $lip, $WIRED_IF detached)"
+					;;
+			esac
+		fi
+		if [ "$MODE" != WIFI ]; then
+			local peers; peers=$(relay_peers)
+			[ "$n" -gt 0 ] && relay_stop
+			ifexists "$WIRED_IF" && ip link set "$WIRED_IF" master "$BR"
+			MODE=WIRED
+			log "startup: no consistent relay state - reset to WIRED ($WIRED_IF bridged)"
+			reannounce $peers
+		fi
+	fi
+	[ "$MODE" = WIRED ] && rules_clean
+	interlock_apply "$MODE"
+}
+
+# Single-instance guard. fd 9 holds an flock on $LOCKF, but children inherit
+# fd 9: after the procd watchdog killed a hung instance, a stuck child (e.g.
+# rmmod blocked in the kernel) can keep the lock forever and every restart
+# would fail. Rules (two controllers = possibly two forwarding paths, so this
+# stays strict):
+#  * a live daemon named in the pid file always wins -> exit;
+#  * lock busy for 10 s but no live daemon -> start only if procd confirms this
+#    process is its camfailover instance (manual starts stay strict); the main
+#    loop retries the lock every 30 s.
+lock_acquire() {
+	local i=0 op="" oc="" inst=""
+	LOCK_HELD=0
+	exec 9> "$LOCKF"
+	while :; do
+		flock -n 9 && { LOCK_HELD=1; break; }
+		[ "$i" -ge 10 ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	[ -s "$PIDF" ] && read -r op < "$PIDF"
+	[ -n "$op" ] && [ "$op" != "$$" ] && oc=$({ tr '\0' ' ' < "/proc/$op/cmdline"; } 2>/dev/null)
+	case "$oc" in
+		*camfailover\ daemon*) echo "camfailover: another instance (pid $op) is running" >&2; exit 1 ;;
+	esac
+	[ "$LOCK_HELD" = 1 ] && return 0
+	inst=$(ubus -t 5 call service list '{"name":"camfailover"}' 2>/dev/null | jsonfilter -e '@.camfailover.instances.instance1.pid' 2>/dev/null)
+	if [ -n "$inst" ] && [ "$inst" = "$$" ]; then
+		logger -t camfailover -p daemon.warning -- "lock $LOCKF held by a leftover process of a dead instance - starting anyway (procd instance pid $$)"
+		return 0
+	fi
+	echo "camfailover: $LOCKF is locked by another process" >&2
+	exit 1
+}
+
+daemon_main() {
+	mkdir -p "$RUN" "$(dirname "$LOCKF")"
+	lock_acquire
+	trap on_term TERM INT
+	trap 'WAKE=1' USR1
+	trap '' HUP PIPE
+	load_config
+	if [ -f "$HIST" ]; then tail -n 200 "$HIST" > "$HIST.t" && mv -f "$HIST.t" "$HIST"; fi
+	HLINES=0; [ -f "$HIST" ] && HLINES=$(wc -l < "$HIST")
+	echo $$ > "$PIDF"
+	now
+	log "controller v$VERSION starting (uptime ${NOW}s, cameras: $CAMERAS)"
+	wd_ping
+	hang_check
+	BOOT_GRACE_END=0; [ "$NOW" -lt 300 ] && BOOT_GRACE_END=300
+	local i=0
+	while [ $i -lt 60 ] && { ! ifexists "$BR" || ! ifexists "$WIRED_IF"; }; do sleep 1; i=$((i + 1)); wd_ping; done
+	IN_TOTAL=$(dd if=/dev/loop0 bs=1024 skip=1 count=1 2>/dev/null | hexdump -n 4 -e '1/4 "%u"' 2>/dev/null)
+	case "$IN_TOTAL" in ''|*[!0-9]*) IN_TOTAL=0 ;; esac
+	WFAIL=0; MODE=""; RES_STATE=""; WIFI_NEXT_ACT=40; WIFI_ACT_N=0; FLAP=0
+	# The brcmfmac wedges at almost every boot (scheduled scans fail, AP never
+	# found; seen on 4 of 4 boots) and a driver reload always clears it.
+	# A healthy boot connects within ~10 s of the controller starting, so during
+	# boot the first reload comes after 20 s instead of 40 s.
+	now; [ "$NOW" -lt 180 ] && WIFI_NEXT_ACT=20
+	CAMS_NOW=0; CAMS_COUNT=0; N_RELAY_START=0
+	find_cam_nic
+	wifi_refresh
+	announce_cleanup
+	wd_ping
+	startup_reconcile
+	wd_ping
+	cams_check
+	now; MODE_SINCE=$NOW
+	klog_scan
+	res_check
+	local next_wired=0 next_cams=0 next_slow=0 next_30=0 next_tcp=0
+	while :; do
+		WAKE=0
+		wd_ping
+		read_override
+		wifi_refresh
+		nic_manage
+		reconcile
+		now
+		[ "$NOW" -ge "$next_wired" ] && { wired_tick; next_wired=$((NOW + CHECK)); }
+		now
+		[ "$NOW" -ge "$next_cams" ] && { cams_check; next_cams=$((NOW + 10)); }
+		[ "$MODE" = WIFI ] && relay_manage
+		[ "$MODE" = WIRED ] && RELAY_STATE=stopped
+		wifi_manage
+		decide
+		now
+		if [ "$NOW" -ge "$next_tcp" ]; then
+			wifi_tcp_check
+			now
+			if [ "$MODE" = WIFI ]; then next_tcp=$((NOW + 10)); else next_tcp=$((NOW + 30)); fi
+		fi
+		if [ "$NOW" -ge "$next_30" ]; then
+			next_30=$((NOW + 30))
+			wifi_harden ps
+			interlock_verify
+			[ "$LOCK_HELD" = 1 ] || { flock -n 9 && LOCK_HELD=1 && log "single-instance lock re-acquired"; }
+		fi
+		if [ "$NOW" -ge "$next_slow" ]; then
+			next_slow=$((NOW + 60))
+			klog_scan
+			res_check
+		fi
+		compute_health
+		write_state
+		[ "$WAKE" = 1 ] && continue
+		now
+		local sl=$TICK d=$((next_wired - NOW))
+		[ "$d" -lt "$sl" ] && sl=$d
+		[ "$sl" -lt 1 ] && sl=1
+		sleep "$sl" &
+		SLEEP_PID=$!
+		wait "$SLEEP_PID" 2>/dev/null
+		kill "$SLEEP_PID" 2>/dev/null
+		wait "$SLEEP_PID" 2>/dev/null
+		SLEEP_PID=""
+	done
+}
+
+# ------------------------------------------------------------------- CLI
+signal_daemon() {
+	local pid
+	[ -s "$PIDF" ] || return 1
+	read -r pid < "$PIDF"
+	grep -q camfailover "/proc/$pid/cmdline" 2>/dev/null && kill -USR1 "$pid" 2>/dev/null
+}
+age() { # seconds -> human
+	local s=$1
+	case "$s" in ''|*[!0-9]*) echo "-"; return ;; esac
+	if [ "$s" -ge 86400 ]; then echo "$((s / 86400))d$(((s % 86400) / 3600))h"
+	elif [ "$s" -ge 3600 ]; then echo "$((s / 3600))h$(((s % 3600) / 60))m"
+	elif [ "$s" -ge 60 ]; then echo "$((s / 60))m$((s % 60))s"
+	else echo "${s}s"; fi
+}
+cli_status() {
+	local k v up
+	[ -r "$STATE" ] || { echo "no state file ($STATE) - controller not running?"; /etc/init.d/camfailover status 2>/dev/null; return 1; }
+	while IFS='=' read -r k v; do
+		case "$k" in *[!a-z0-9_]*|'') continue ;; esac
+		eval "S_$k=\$v"
+	done < "$STATE"
+	now; up=$NOW
+	local alive=no
+	[ -n "$S_pid" ] && grep -q camfailover "/proc/$S_pid/cmdline" 2>/dev/null && alive=yes
+	echo "camerabridge failover v$S_version   mode: $S_mode   healthy: $S_healthy ($S_reason)"
+	echo "  controller pid $S_pid alive=$alive, state age $(age $((up - S_updated_up))), override: $S_override"
+	echo "  in mode for:   $(age $((up - ${S_mode_since_up:-$up})))"
+	echo "  last change:   ${S_last_transition:-none since controller start}"
+	echo "  forwarding:    paths=$S_paths eth0_bridged=$S_eth0_bridged relayd_pid=${S_relayd_pid:--} relay=$S_relay"
+	echo "  powerline:     $S_wired (fail streak $S_wired_fail_streak; failback needs ${S_recover_needed_s}s stable)"
+	echo "  wifi:          $S_wifi ${S_wifi_ip}  (tcp probe: ${S_wifi_tcp:-unknown})"
+	echo "  camera NIC:    ${S_cam_nic:-none} $S_cam_nic_state"
+	echo "  cameras:       $S_cameras_up/$S_cameras_total  ($S_camera_detail)"
+	if [ -n "$S_last_path_ok_up" ]; then echo "  last verified healthy path: $(age $((up - S_last_path_ok_up))) ago"; fi
+	echo "  resources:     $S_res ($S_res_detail) overlay free ${S_overlay_free_kb}k of ${S_overlay_total_kb}k, files $S_overlay_files, /tmp free ${S_tmp_free_kb}k, mem avail ${S_mem_avail_kb}k, temp $((${S_temp_mc:-0} / 1000))C, watchdog $S_watchdog (service watchdog ${S_service_watchdog:-off})"
+	echo "  kernel msgs:   $S_klog"
+	echo "  counters:      $S_counters"
+	echo "recent history:"
+	tail -n "${1:-12}" "$HIST" 2>/dev/null | sed 's/^/  /'
+}
+cli_disable() {
+	/etc/init.d/camfailover stop
+	/etc/init.d/camfailover disable
+	restore_wired
+	echo "camfailover disabled; plain wired bridge restored (eth0+eth1 in br-lan, relayd stopped)."
+}
+restore_wired() {
+	load_config
+	for p in $(pidof relayd); do kill "$p" 2>/dev/null; done
+	sleep 1
+	for p in $(pidof relayd); do kill -9 "$p" 2>/dev/null; done
+	rules_clean
+	announce_cleanup
+	nft delete table inet "$NFT_TABLE" 2>/dev/null
+	ifexists "$WIRED_IF" && ip link set "$WIRED_IF" master "$BR"
+	ifexists "$WIRED_IF" && ip link set "$WIRED_IF" up
+}
+
+case "$1" in
+	daemon) daemon_main ;;
+	status|"") cli_status "$2" ;;
+	history) tail -n "${2:-50}" "$HIST" 2>/dev/null ;;
+	log) logread -e camfailover | tail -n "${2:-50}" ;;
+	force)
+		case "$2" in wired|wifi) ;; *) echo "usage: camfailover force wired|wifi [minutes]"; exit 1 ;; esac
+		m=${3:-60}; now
+		echo "$2 $((NOW + m * 60))" > "$RUN/override"
+		logger -t camfailover "manual override: force $2 for $m min"
+		signal_daemon; echo "override: $2 for $m minutes (camfailover auto to clear)" ;;
+	auto) rm -f "$RUN/override"; logger -t camfailover "manual override cleared"; signal_daemon; echo "automatic mode" ;;
+	simulate)
+		case "$2" in
+			wired-fail|relay-stall|unhealthy|no_reboot)
+				now; echo $((NOW + ${3:-60})) > "$RUN/sim_$(echo "$2" | tr '-' '_')"
+				logger -t camfailover "TEST: simulate $2 for ${3:-60}s"; signal_daemon; echo "simulating $2 for ${3:-60}s" ;;
+			clear) rm -f "$RUN"/sim_*; signal_daemon; echo "simulations cleared" ;;
+			*) echo "usage: camfailover simulate wired-fail|relay-stall|unhealthy|no_reboot SECONDS | clear"; exit 1 ;;
+		esac ;;
+	restart) /etc/init.d/camfailover restart ;;
+	disable) cli_disable ;;
+	enable) /etc/init.d/camfailover enable; /etc/init.d/camfailover start; echo "enabled and started" ;;
+	restore-wired) restore_wired; echo "wired bridge restored (if the controller is running it will re-evaluate)" ;;
+	*) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
